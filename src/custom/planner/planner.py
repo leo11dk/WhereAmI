@@ -1,13 +1,272 @@
 from __future__ import annotations
 
+import json
+import math
+import os
+import re
 import sys
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+
+COLORS = ("blue", "green", "orange")
+PLAN_SCHEMA = {
+    "type": "object",
+    "required": ["steps"],
+    "additionalProperties": False,
+    "properties": {
+        "steps": {
+            "type": "array",
+            "maxItems": 6,
+            "items": {
+                "type": "object",
+                "required": ["mission", "goal", "color"],
+                "additionalProperties": False,
+                "properties": {
+                    "mission": {"type": "integer", "enum": [1, 2, 3, 4, 5, 6]},
+                    "goal": {
+                        "type": ["array", "null"],
+                        "items": {"type": "number"},
+                        "minItems": 2,
+                        "maxItems": 2,
+                    },
+                    "color": {"enum": [*COLORS, None]},
+                },
+            },
+        }
+    },
+}
+
+SYSTEM_PROMPT = """Extract the exact sequence of robot missions in the instruction.
+Return one step for every requested mission, including actions in before/after
+clauses. For "A before B" or "Before B, do A", output A then B.
+For "A after B" or "After B, do A", output B then A.
+Expand every listed mission number. "Missions 3, 5 and 4" means three steps.
+Include the final action even when it is introduced by "finish with" or "finally".
+Close the steps array immediately after the last requested mission.
+
+1: Walk to the specified world coordinates. Copy both coordinates into goal as [x, y].
+2: Go to the cone of the specified color. Copy it into color as blue, green, or orange.
+3: Traverse the cliff or gap course from entrance to exit.
+4: Identify the rooms and deliver the pencil to the classroom.
+5: Use the Panda arm to place the pencil into the pencil holder.
+6: Score a soccer goal by putting the ball into the net.
+
+Use null for goal and color when they do not apply or the instruction omits them.
+Use an empty steps array if the requested actions or their order cannot be determined.
+Keep every explicitly requested step. Do not infer additional missions, coordinates, or colors.
+Some instructions ask for only one or two missions. Mission 6 requires an explicit
+request to score in soccer, put the ball in the net, or run mission 6.
+"""
+
+EXAMPLES = (
+    (
+        "Before scoring a goal, go to the orange cone. Finally walk to (15.3, 12).",
+        [(2, None, "orange"), (6, None, None), (1, [15.3, 12], None)],
+    ),
+    (
+        "Go to the blue cone after delivering a pencil to the classroom.",
+        [(4, None, None), (2, None, "blue")],
+    ),
+    (
+        "Start by scoring. Next, have the Panda place the pencil in the holder. "
+        "Then visit the green cone and walk to (16.5, 8). "
+        "After that, identify the rooms and deliver the pencil to the classroom. "
+        "Finish with the cliff course.",
+        [
+            (6, None, None), (5, None, None), (2, None, "green"),
+            (1, [16.5, 8], None), (4, None, None), (3, None, None),
+        ],
+    ),
+    (
+        "Do mission 2 for the orange cone, then missions 5, 3 and 4. "
+        "Next do mission 1 at (14.8, 12.5). Finish with mission 6.",
+        [
+            (2, None, "orange"), (5, None, None), (3, None, None),
+            (4, None, None), (1, [14.8, 12.5], None), (6, None, None),
+        ],
+    ),
+    (
+        "Walk to the target coordinates given later.",
+        [(1, None, None)],
+    ),
+    (
+        "After the Panda places the pencil into its holder, traverse the gaps.",
+        [(5, None, None), (3, None, None)],
+    ),
+)
+NUMBER = re.compile(
+    r"(?<![\w.])[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+    r"(?:[eE][+-]?[0-9]+)?(?!\w|\.[0-9])"
+)
+COMPETITION_PREFIX = "Please run mission "
+COMPETITION_SEPARATOR = ", then run mission "
+COORDINATE = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+COMPETITION_GOAL = re.compile(rf"1 at \(({COORDINATE}),\s*({COORDINATE})\)")
+COMPETITION_COLOR = re.compile(r"2 for the (blue|green|orange) cone")
+COMPETITION_SCHEMA = {
+    "type": "object",
+    "required": ["order", "goal", "color"],
+    "additionalProperties": False,
+    "properties": {
+        "order": {
+            "type": "array",
+            "minItems": 6,
+            "maxItems": 6,
+            "items": {"type": "integer", "enum": [1, 2, 3, 4, 5, 6]},
+        },
+        "goal": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {"type": "number"},
+        },
+        "color": {"enum": list(COLORS)},
+    },
+}
+COMPETITION_PROMPTS = (
+    "Convert the command into JSON. The order field lists mission numbers in the exact order "
+    "they appear. The goal field copies x and y as written. The color field copies the cone "
+    "color. Read every clause.",
+    "Read the sentence left to right. For each mention of mission N, append N to order. "
+    "Copy the literal coordinate pair after at into goal. Copy the literal color word "
+    "before cone into color.",
+    """Extract the six mission numbers in the order written.
+Copy the two coordinates of mission 1 in x,y order and the cone color of mission 2.
+Example: Please run mission 3, then run mission 2 for the green cone, then run
+mission 4, then run mission 6, then run mission 5, then run mission 1 at (16, 10.5).
+Return {"order":[3,2,4,6,5,1],"goal":[16,10.5],"color":"green"} for that example.
+Use the values from the new instruction.
+""",
+)
+
+
+def _request_plan(instruction: str) -> str:
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for example, steps in EXAMPLES:
+        messages.append({"role": "user", "content": example})
+        messages.append({"role": "assistant", "content": json.dumps({
+            "steps": [{"mission": mission, "goal": goal, "color": color}
+                      for mission, goal, color in steps]
+        })})
+    messages.append({"role": "user", "content": instruction})
+    return _ollama_chat(messages, PLAN_SCHEMA, 512)
+
+
+def _ollama_chat(messages: list[dict], schema: dict, token_limit: int) -> str:
+    base_url = os.environ.get("HAIC_PLANNER_URL", "http://127.0.0.1:11434")
+    model = os.environ.get("HAIC_PLANNER_MODEL", "qwen2.5:1.5b")
+    payload = {
+        "model": model,
+        "messages": messages,
+        "format": schema,
+        "stream": False,
+        "options": {"temperature": 0, "num_predict": token_limit},
+    }
+    request = Request(
+        f"{base_url.rstrip('/')}/api/chat",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urlopen(request, timeout=30) as response:
+            return json.load(response)["message"]["content"]
+    except HTTPError as exc:
+        raise RuntimeError(f"Ollama rejected the request for {model!r} (HTTP {exc.code}).") from exc
+    except (URLError, TimeoutError) as exc:
+        raise RuntimeError(f"Ollama did not respond at {base_url}.") from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("Ollama returned an invalid chat response.") from exc
+
+
+def _competition_plan(instruction: str) -> list:
+    clauses = instruction[len(COMPETITION_PREFIX):].removesuffix(".").split(
+        COMPETITION_SEPARATOR
+    )
+    order, goal, color = [], None, None
+    for clause in clauses:
+        if coordinate_match := COMPETITION_GOAL.fullmatch(clause):
+            order.append(1)
+            goal = [float(value) for value in coordinate_match.groups()]
+        elif color_match := COMPETITION_COLOR.fullmatch(clause):
+            order.append(2)
+            color = color_match[1]
+        elif clause in ("3", "4", "5", "6"):
+            order.append(int(clause))
+        else:
+            raise ValueError(f"Invalid competition mission clause: {clause!r}. See custom/README.md.")
+
+    if sorted(order) != [1, 2, 3, 4, 5, 6]:
+        raise ValueError("The competition instruction must include missions 1–6 once each.")
+    if not all(math.isfinite(value) for value in goal):
+        raise ValueError("Mission 1 requires two finite world coordinates.")
+
+    expected = {"order": order, "goal": goal, "color": color}
+    for prompt in COMPETITION_PROMPTS:
+        messages = [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": instruction},
+        ]
+        content = _ollama_chat(messages, COMPETITION_SCHEMA, 128)
+        try:
+            result = json.loads(content)
+        except (TypeError, ValueError):
+            continue
+        if result == expected and all(type(mission) is int for mission in result["order"]):
+            params = {1: {"goal": result["goal"]}, 2: {"color": result["color"]}}
+            return [(mission, params[mission]) if mission in params else mission
+                    for mission in result["order"]]
+    raise ValueError("The model plan differs from the competition instruction. No missions started.")
+
+
+def _parse_steps(content: str, instruction: str) -> list[int | tuple[int, dict]]:
+    try:
+        result = json.loads(content)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("The planner did not return valid JSON.") from exc
+    steps = result.get("steps") if isinstance(result, dict) else None
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("No mission steps could be determined from the instruction.")
+    if len(steps) > 6:
+        raise ValueError("A plan can contain at most six mission steps.")
+
+    instruction_numbers = [float(match.group()) for match in NUMBER.finditer(instruction)]
+    instruction_words = set(re.findall(r"[a-z]+", instruction.lower()))
+    plan_steps = []
+    for step in steps:
+        if not isinstance(step, dict):
+            raise ValueError("The planner returned an invalid mission step.")
+        mission = step.get("mission")
+        if type(mission) is not int or not 1 <= mission <= 6:
+            raise ValueError(f"Invalid mission number: {mission!r}.")
+        if mission == 1:
+            goal = step.get("goal")
+            if not isinstance(goal, list) or len(goal) != 2 or not all(
+                type(value) in (int, float) and math.isfinite(value) for value in goal
+            ):
+                raise ValueError("Mission 1 requires two finite world coordinates.")
+            if not all(instruction_numbers.count(value) >= goal.count(value) for value in goal):
+                raise ValueError("Mission 1 coordinates must appear in the instruction.")
+            plan_steps.append((mission, {"goal": goal}))
+        elif mission == 2:
+            color = step.get("color")
+            if color not in COLORS or color not in instruction_words:
+                raise ValueError("Mission 2 requires the cone color blue, green, or orange.")
+            plan_steps.append((mission, {"color": color}))
+        else:
+            plan_steps.append(mission)
+    return plan_steps
 
 
 def plan(instruction: str) -> list:
     """Return ordered mission numbers (1-6) or (number, params) pairs."""
 
-    # TODO: Convert the instruction into mission numbers and parameters.
-    raise NotImplementedError("custom/planner/planner.py: plan() is not implemented yet")
+    instruction = instruction.strip()
+    if not instruction:
+        raise ValueError("Enter an English mission instruction.")
+    if instruction.startswith(COMPETITION_PREFIX):
+        return _competition_plan(instruction)
+    return _parse_steps(_request_plan(instruction), instruction)
 
 
 if __name__ == "__main__":
