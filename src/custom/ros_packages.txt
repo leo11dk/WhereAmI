@@ -1,3 +1,4 @@
 # Mission ROS/apt dependencies, one per line. Apply with setup/install_ros_deps.sh.
 ros-humble-rviz2
 ros-humble-tf2-tools
+ros-humble-slam-toolbox

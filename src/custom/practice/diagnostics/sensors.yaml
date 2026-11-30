@@ -1,0 +1,7 @@
+haic_sensor_check:
+  ros__parameters:
+    use_sim_time: true
+    report_period_sec: 2.0
+    stale_wall_sec: 3.0
+    stale_sim_sec: 0.5
+    rate_window_wall_sec: 4.0
