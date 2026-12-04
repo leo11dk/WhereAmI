@@ -91,3 +91,52 @@ def plan_landmark_route(position, landmark, clearance=0.85):
     waypoints.append(RouteWaypoint('landmark', target.navigation_xy,
         None if target.id in door_ids else destination))
     return tuple(waypoints)
+
+
+def plan_coordinate_route(position, target_xy, clearance=0.85):
+    """Route a practice coordinate through public doors when it crosses regions."""
+    if (not math.isfinite(clearance) or clearance < 0.75
+            or len(position) != 2 or len(target_xy) != 2
+            or not all(math.isfinite(v) for v in (*position, *target_xy))):
+        raise ValueError('route coordinates and clearance must be finite')
+    source = start_region(*position)
+    destination = region_at(*target_xy)
+    if destination == 'unknown' or source == destination:
+        return (RouteWaypoint('coordinate_goal', tuple(target_xy),
+                              None if destination == 'unknown' else destination),)
+
+    waypoints = []
+    if source != Region.CORRIDOR.value:
+        door = _door(source, position)
+        waypoints.extend((
+            RouteWaypoint('exit_room_approach', door_side(door, True, clearance), source),
+            RouteWaypoint('exit_to_corridor', door_side(door, False, clearance),
+                          Region.CORRIDOR.value),
+        ))
+
+    corridor = REGION_BOUNDS[Region.CORRIDOR]
+    spine_x = (corridor[0] + corridor[1]) / 2
+    departure_y = waypoints[-1].xy[1] if waypoints else position[1]
+    departure = (spine_x, departure_y)
+    if ((waypoints or abs(position[0] - spine_x) > 0.75)
+            and (not waypoints or math.dist(waypoints[-1].xy, departure) > 0.15)):
+        waypoints.append(RouteWaypoint('corridor_departure', departure,
+                                       Region.CORRIDOR.value))
+
+    if destination != Region.CORRIDOR.value:
+        door = _door(destination, target_xy)
+        outside = door_side(door, False, clearance)
+        arrival = (spine_x, outside[1])
+        anchor = waypoints[-1].xy if waypoints else position
+        if math.dist(anchor, arrival) > 0.15:
+            waypoints.append(RouteWaypoint('corridor_arrival', arrival,
+                                           Region.CORRIDOR.value))
+        anchor = waypoints[-1].xy if waypoints else position
+        if math.dist(anchor, outside) > 0.15:
+            waypoints.append(RouteWaypoint('destination_corridor_approach', outside,
+                                           Region.CORRIDOR.value))
+        inside = door_side(door, True, clearance)
+        waypoints.append(RouteWaypoint('enter_destination', inside, destination))
+
+    waypoints.append(RouteWaypoint('coordinate_goal', tuple(target_xy), destination))
+    return tuple(waypoints)

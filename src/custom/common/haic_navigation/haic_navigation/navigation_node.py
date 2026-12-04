@@ -369,7 +369,7 @@ class Navigator(Node):
         if (
             not 0.1 <= self.p('robot_radius_m') <= 2
             or not 0 <= self.p('safety_margin_m') <= 1
-            or not 0 < self.p('max_vx') <= 0.15
+            or not 0 < self.p('max_vx') <= 0.18
             or not 0 < self.p('max_wz') <= 0.35
             or not self.p('goal_tolerance_m') <= 0.3
             or not self.p('settle_sec') >= 0.5

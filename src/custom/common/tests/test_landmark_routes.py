@@ -1,9 +1,26 @@
 import unittest
-from custom.common.landmark_routes import plan_landmark_route, start_region
+from custom.common.landmark_routes import plan_coordinate_route, plan_landmark_route, start_region
 from custom.common.landmarks import LandmarkId, Region, LANDMARKS, DOOR_GEOMETRY, get_landmark
 
 
 class LandmarkRouteTests(unittest.TestCase):
+    def test_cross_region_coordinate_goal_uses_door_waypoints(self):
+        route = plan_coordinate_route((16.0, 12.0), (20.0, 10.0))
+        self.assertEqual([w.stage for w in route], [
+            'corridor_arrival', 'destination_corridor_approach',
+            'enter_destination', 'coordinate_goal',
+        ])
+        self.assertEqual(route[0].xy, (15.5, 10.5))
+        self.assertEqual(route[1].xy, (17.15, 10.5))
+        self.assertEqual(route[2].xy, (18.85, 10.5))
+        self.assertEqual(route[3].xy, (20.0, 10.0))
+        self.assertEqual(route[-1].expected_region, Region.MIDDLE_ROOM.value)
+
+    def test_same_region_coordinate_goal_stays_direct(self):
+        route = plan_coordinate_route((16.0, 11.0), (16.0, 12.0))
+        self.assertEqual(len(route), 1)
+        self.assertEqual(route[0].stage, 'coordinate_goal')
+
     def test_cones_in_one_room_never_leave_the_room(self):
         for target in [LandmarkId.LEFT_CONE_CENTER, LandmarkId.MIDDLE_CONE_CENTER,
                        LandmarkId.RIGHT_CONE_CENTER]:

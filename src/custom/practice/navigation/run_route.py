@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 SRC_ROOT = Path(__file__).resolve().parents[3]
 if str(SRC_ROOT) not in sys.path:
@@ -69,6 +70,7 @@ def main(argv=None):
     )
     from referee import Referee, default_results_path
     from custom.common.navigation_client import NavigationClient
+    from custom.common.landmark_routes import plan_coordinate_route
 
     class RouteMission(Mission):
         MISSION = 1
@@ -86,20 +88,49 @@ def main(argv=None):
                     result = self.navigation.go_to_landmark(
                         args.landmark[index].id, yaw=yaw, timeout=args.timeout
                     )
-                else:
-                    result = self.navigation.go_to(x, y, yaw=yaw, timeout=args.timeout)
+                    position = self.navigation.get_position()
+                    leg = dict(stage='landmark', navigation=asdict(result),
+                        position=asdict(position), room=asdict(self.navigation.get_room()))
+                    legs.append(leg)
+                    self.log('[route] ' + json.dumps(leg))
+                    if not result.succeeded:
+                        return MissionResult(1, FAIL, result.reason, data={'route': legs})
+                    if not position.valid:
+                        return MissionResult(1, FAIL, position.reason, data={'route': legs})
+                    continue
+
+                goal_deadline = time.monotonic() + args.timeout
                 position = self.navigation.get_position()
-                leg = dict(
-                    navigation=asdict(result),
-                    position=asdict(position),
-                    room=asdict(self.navigation.get_room()),
-                )
-                legs.append(leg)
-                self.log('[route] ' + json.dumps(leg))
-                if not result.succeeded:
-                    return MissionResult(1, FAIL, result.reason, data={'route': legs})
+                while not position.valid and time.monotonic() < goal_deadline:
+                    time.sleep(0.05)
+                    position = self.navigation.get_position()
                 if not position.valid:
                     return MissionResult(1, FAIL, position.reason, data={'route': legs})
+                waypoints = plan_coordinate_route((position.x, position.y), (x, y))
+                for waypoint in waypoints:
+                    remaining = goal_deadline - time.monotonic()
+                    if remaining <= 0:
+                        return MissionResult(1, FAIL, 'coordinate route timed out',
+                                             data={'route': legs})
+                    result = self.navigation.go_to(*waypoint.xy,
+                        yaw=yaw if waypoint is waypoints[-1] else None,
+                        timeout=remaining)
+                    position = self.navigation.get_position()
+                    room = self.navigation.get_room()
+                    leg = dict(stage=waypoint.stage, navigation=asdict(result),
+                        position=asdict(position), room=asdict(room),
+                        expected_region=waypoint.expected_region)
+                    legs.append(leg)
+                    self.log('[route] ' + json.dumps(leg))
+                    if not result.succeeded:
+                        return MissionResult(1, FAIL, result.reason, data={'route': legs})
+                    if not position.valid:
+                        return MissionResult(1, FAIL, position.reason, data={'route': legs})
+                    if (waypoint.expected_region
+                            and (not room.valid or room.region != waypoint.expected_region)):
+                        return MissionResult(1, FAIL,
+                            'ROUTE_REGION_NOT_CONFIRMED: ' + waypoint.stage,
+                            data={'route': legs})
             return self.result(route=legs)
 
     child_environment = environment(args.headless)

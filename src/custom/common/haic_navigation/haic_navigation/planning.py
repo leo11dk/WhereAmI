@@ -264,7 +264,7 @@ def plan_observed_path(occupancy, geom, start, goal, radius):
     raise ValueError('NO_OBSERVED_FREE_PROGRESS_TOWARD_GOAL')
 
 
-def waypoint_command(pose, waypoint, goal, max_vx=0.15, max_wz=0.35, min_vx=0.0):
+def waypoint_command(pose, waypoint, goal, max_vx=0.18, max_wz=0.35, min_vx=0.0):
     x, y, yaw = pose
     dx, dy = np.asarray(waypoint) - [x, y]
     error = wrap_angle(math.atan2(dy, dx) - yaw)
