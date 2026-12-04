@@ -754,17 +754,13 @@ class Navigator(Node):
         except ValueError as exc:
             error = str(exc)
 
-        # Stop wall following only after measurable movement and a complete
-        # route to the original goal; a new partial ray can lead back to the wall.
+        # A complete safe route can resume even while stationary. A partial
+        # exploration path must not interrupt an established wall-following step.
         complete = (
             normal_path is not None
             and np.linalg.norm(normal_path[-1] - self.goal) < 1e-6
         )
-        can_leave_wall = (
-            recovery.active
-            and complete
-            and np.linalg.norm(pose[:2] - recovery.entry) >= 0.4
-        )
+        can_leave_wall = recovery.active and complete
         use_normal = normal_path is not None and (
             can_leave_wall
             or (not recovery.active and not recovery.repeated_invalidations(now))
@@ -775,19 +771,34 @@ class Navigator(Node):
                 recovery.leave()
             reason = 'FOLLOWING_PATH'
         else:
+            was_active = recovery.active
+            observation_waits = {
+                'WAIT_OBSERVED_START_FOOTPRINT',
+                'GOAL_NOT_OBSERVED_FREE',
+                'NO_OBSERVED_WALL_FOR_RECOVERY',
+                'INSUFFICIENT_WALL_FOR_RECOVERY',
+            }
             try:
+                if error in ('WAIT_OBSERVED_START_FOOTPRINT', 'GOAL_NOT_OBSERVED_FREE'):
+                    raise ValueError(error)
                 recovery.begin(pose[:2], now)
                 path, free = wall_follow_path(
                     grid, self.geom, pose[:2], self.goal, radius, recovery
                 )
                 reason = 'WALL_RECOVERY'
             except ValueError as exc:
+                waiting_for_observation = str(exc) in observation_waits
+                if waiting_for_observation and not was_active:
+                    # No usable wall evidence means we are waiting for a map,
+                    # not starting a wall-following session or its travel timer.
+                    recovery.leave()
                 self.command(0.0, 0.0)
                 self.path = []
                 self.free = None
                 self.publish_path()
-                detail = str(exc) if error is None else error + '; ' + str(exc)
-                self.reason = 'WAIT_RECOVERY_PATH: ' + detail
+                detail = str(exc) if error is None or error == str(exc) else error + '; ' + str(exc)
+                waiting_state = 'WAIT_OBSERVED_PATH' if waiting_for_observation else 'WAIT_RECOVERY_PATH'
+                self.reason = waiting_state + ': ' + detail
                 self.next_plan_at = now + recovery.retry_interval_sec
                 if now - self.last_progress > self.p('stall_timeout_sec'):
                     self.finish('FAILED', 'NO_SAFE_RECOVERY_PATH: ' + detail)

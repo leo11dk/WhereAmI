@@ -310,6 +310,56 @@ class NavigationProtocolTests(unittest.TestCase):
         np.testing.assert_array_equal(node.path[-1], target)
         self.assertEqual(node.reason, 'WALL_RECOVERY')
 
+    def test_initial_map_wait_does_not_start_wall_mode_and_resumes_when_filled(self):
+        node = self.planning_node(online=True)
+        node.occupancy[:] = -1
+        node.occupancy[34:47, 29:42] = 0
+        pose = np.array([3.5, 4.0, 0.0])
+        self.assertFalse(node._refresh_path(pose, 10.0))
+        self.assertTrue(node.reason.startswith('WAIT_OBSERVED_PATH:'))
+        self.assertFalse(node.path_recovery.active)
+        self.assertIsNone(node.path_recovery.update(pose[:2], 60.0))
+        self.assertEqual(node.commands[-1], (0.0, 0.0))
+        node.occupancy[:] = 0
+        node.map_dirty = True
+        self.assertTrue(node._refresh_path(pose, 10.5))
+        self.assertEqual(node.reason, 'FOLLOWING_PATH')
+        np.testing.assert_array_equal(node.path[-1], node.goal)
+        self.assertFalse(node.path_recovery.active)
+
+    def test_complete_route_leaves_wall_mode_without_any_movement(self):
+        node = self.planning_node(online=True)
+        pose = np.array([3.5, 4.0, 0.0])
+        node.path_recovery.begin(pose[:2], 10.0)
+        self.assertTrue(node._refresh_path(pose, 10.5))
+        self.assertFalse(node.path_recovery.active)
+        self.assertEqual(node.reason, 'FOLLOWING_PATH')
+        np.testing.assert_array_equal(node.path[-1], node.goal)
+
+    def test_unobserved_start_waits_without_attempting_wall_following(self):
+        node = self.planning_node(online=True)
+        node.occupancy[:] = -1
+        self.assertFalse(node._refresh_path(np.array([3.5, 4.0, 0.0]), 10.0))
+        self.assertIn('WAIT_OBSERVED_START_FOOTPRINT', node.reason)
+        self.assertTrue(node.reason.startswith('WAIT_OBSERVED_PATH:'))
+        self.assertFalse(node.path_recovery.active)
+        self.assertEqual(node.commands[-1], (0.0, 0.0))
+
+    def test_partial_route_does_not_interrupt_existing_parallel_wall_target(self):
+        node = self.planning_node(online=True)
+        node.occupancy[:, 50:] = -1
+        node.occupancy[:, 50] = 100
+        pose = np.array([3.5, 4.0, 0.0])
+        partial, _ = plan_observed_path(node.occupancy, node.geom, pose[:2], node.goal, 0.3)
+        self.assertGreater(np.linalg.norm(partial[-1] - node.goal), 0.1)
+        node.path_recovery.begin(pose[:2], 10.0)
+        node.path_recovery.target = np.array([3.5, 4.8])
+        node.path_recovery.direction = np.array([0.0, 1.0])
+        self.assertTrue(node._refresh_path(pose, 10.5))
+        self.assertTrue(node.path_recovery.active)
+        self.assertEqual(node.reason, 'WALL_RECOVERY')
+        np.testing.assert_array_equal(node.path[-1], [3.5, 4.8])
+
     def test_recovery_cannot_run_forever_even_if_waypoints_show_progress(self):
         node = self.planning_node(online=True)
         node.path_recovery.begin([3.5, 4.0], 10.0)
