@@ -1,10 +1,23 @@
+"""Official entry point: shared robot nodes persist across all missions."""
+from pathlib import Path
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription  # noqa: F401
-from launch.launch_description_sources import PythonLaunchDescriptionSource  # noqa: F401
-from launch_ros.actions import Node  # noqa: F401
-from launch_ros.substitutions import FindPackageShare  # noqa: F401
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import EnvironmentVariable, LaunchConfiguration, PathJoinSubstitution
+from launch_ros.substitutions import FindPackageShare
 
 
-def generate_launch_description() -> LaunchDescription:
+def generate_launch_description():
+    common = Path(__file__).resolve().parent / 'common'
     return LaunchDescription([
+        DeclareLaunchArgument('data_dir', default_value=EnvironmentVariable(
+            'HAIC_NAV_DATA_DIR', default_value=str(common / 'data/navigation'))),
+        DeclareLaunchArgument('runtime_file', default_value=EnvironmentVariable(
+            'HAIC_NAV_CONFIG', default_value=str(common / 'config/navigation.json'))),
+        DeclareLaunchArgument('show_map', default_value=EnvironmentVariable(
+            'HAIC_NAV_SHOW_MAP', default_value='true'), choices=['true', 'false']),
+        IncludeLaunchDescription(PythonLaunchDescriptionSource(PathJoinSubstitution([
+            FindPackageShare('haic_navigation'), 'launch', 'navigation.launch.py',
+        ])), launch_arguments={name: LaunchConfiguration(name)
+             for name in ('data_dir', 'runtime_file', 'show_map')}.items()),
     ])
