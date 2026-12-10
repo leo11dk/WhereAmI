@@ -47,7 +47,7 @@ def door_side(door, inside, clearance):
     return tuple(v + sign * clearance * n for v, n in zip(point.xy, door.normal))
 
 
-def plan_landmark_route(position, landmark, clearance=0.85):
+def plan_landmark_route(position, landmark, clearance=0.85, *, inside_goal=None):
     """Leave the current room, traverse the corridor, then approach the target."""
     if not math.isfinite(clearance) or clearance < 0.75:
         raise ValueError('door clearance must be finite and at least 0.75m')
@@ -55,6 +55,8 @@ def plan_landmark_route(position, landmark, clearance=0.85):
     source = start_region(*position)
     destination = target.region.value
     door_ids = {d.landmark for d in DOOR_GEOMETRY}
+    if inside_goal is not None and (target.id not in door_ids or region_at(*inside_goal) != destination):
+        raise ValueError('inside goal must lie in the room served by the door')
     waypoints = []
     if source != destination:
         if source != Region.CORRIDOR.value:
@@ -84,12 +86,15 @@ def plan_landmark_route(position, landmark, clearance=0.85):
             if target.id not in door_ids:
                 waypoints.append(RouteWaypoint('enter_destination',
                     door_side(door, True, clearance), destination))
-    elif target.id in door_ids:
+    elif target.id in door_ids and inside_goal is None:
         door = _door(destination, position, target.id)
         waypoints.append(RouteWaypoint('destination_room_approach',
             door_side(door, True, clearance), source))
-    waypoints.append(RouteWaypoint('landmark', target.navigation_xy,
-        None if target.id in door_ids else destination))
+    if inside_goal is not None:
+        waypoints.append(RouteWaypoint('room_goal', inside_goal, destination))
+    else:
+        waypoints.append(RouteWaypoint('landmark', target.navigation_xy,
+            None if target.id in door_ids else destination))
     return tuple(waypoints)
 
 

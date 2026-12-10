@@ -19,6 +19,7 @@ NAVIGATION_DEFAULTS = dict(
     robot_radius_m=0.35,
     safety_margin_m=0.15,
     max_vx=0.18,
+    straight_cruise_vx=0.18,
     max_wz=0.35,
     max_accel=0.15,
     max_angular_accel=0.4,

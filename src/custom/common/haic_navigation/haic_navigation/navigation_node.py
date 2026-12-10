@@ -60,6 +60,7 @@ class Navigator(Node):
         self.map_error = 'WAIT_MAP'
         self.map_dirty = False
         self.observed_floor = None
+        self.floor_map_z = self.floor_stamp = None
         self.last_pose = None
         self.health_lost_wall = None
         self.pose_lost_wall = None
@@ -209,6 +210,7 @@ class Navigator(Node):
 
     def on_respawn(self, _msg):
         self.recovery.respawn(self.now())
+        self.observed_floor = self.floor_map_z = self.floor_stamp = None
         if self.state == 'ACTIVE':
             self.finish('FAILED', 'PUBLIC_RESPAWN_REQUIRES_NEW_GOAL')
         self.inputs.clear()
@@ -299,6 +301,8 @@ class Navigator(Node):
                     if self.p('online_mapping'):
                         floor = floor_height(points)
                         self.observed_floor = floor
+                        self.floor_map_z = float(rotation[2, 2] * floor + translation[2])
+                        self.floor_stamp = stamp
                     height = points[:, 2] - floor
                     keep = (
                         np.all(np.isfinite(points), axis=1)
@@ -350,6 +354,7 @@ class Navigator(Node):
                 return False, 'WAIT_OBSERVED_FLOOR'
         positive = (
             'max_vx',
+            'straight_cruise_vx',
             'max_wz',
             'max_accel',
             'max_angular_accel',
@@ -370,6 +375,7 @@ class Navigator(Node):
             not 0.1 <= self.p('robot_radius_m') <= 2
             or not 0 <= self.p('safety_margin_m') <= 1
             or not 0 < self.p('max_vx') <= 0.18
+            or not self.p('max_vx') <= self.p('straight_cruise_vx') <= 0.30
             or not 0 < self.p('max_wz') <= 0.35
             or not self.p('goal_tolerance_m') <= 0.3
             or not self.p('settle_sec') >= 0.5
@@ -459,6 +465,8 @@ class Navigator(Node):
                     np.linalg.norm(self.goal - self.last_pose[:2])
                 )
         payload['observed_floor_z_m'] = self.observed_floor
+        payload['floor_map_z_m'] = self.floor_map_z
+        payload['floor_stamp_sim_sec'] = self.floor_stamp
         payload['client_hold'] = self.client_hold_since is not None
         msg = String()
         msg.data = json.dumps(payload, allow_nan=False)
@@ -869,19 +877,26 @@ class Navigator(Node):
         return waypoint
 
     def _follow_waypoint(self, pose, waypoint, now):
+        delta = np.asarray(waypoint) - pose[:2]
+        error = wrap_angle(math.atan2(delta[1], delta[0]) - pose[2])
+        max_vx = self.p('max_vx')
+        if (
+            not self.path_recovery.active
+            and np.linalg.norm(delta) >= 1.2
+            and np.linalg.norm(self.goal - pose[:2]) >= 1.2
+            and abs(error) <= 0.15
+        ):
+            max_vx = self.p('straight_cruise_vx')
         desired = waypoint_command(
             pose,
             waypoint,
             self.goal,
-            self.p('max_vx'),
+            max_vx,
             self.p('max_wz'),
             min_vx=min(0.11, self.p('max_vx')),
         )
-        if self.path_recovery.active:
-            direction = np.asarray(waypoint) - pose[:2]
-            error = wrap_angle(math.atan2(direction[1], direction[0]) - pose[2])
-            if abs(error) > self.path_recovery.align_tolerance_rad:
-                desired = (0.0, desired[1])
+        if self.path_recovery.active and abs(error) > self.path_recovery.align_tolerance_rad:
+            desired = (0.0, desired[1])
         self._send_motion(desired, pose, now)
 
     def _send_motion(self, desired, pose, now):

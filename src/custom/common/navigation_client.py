@@ -507,19 +507,20 @@ class NavigationClient:
         self._cancel(goal_id)
 
     def go_to_landmark(
-        self, landmark: LandmarkId | str, *, yaw=None, timeout=None
+        self, landmark: LandmarkId | str, *, yaw=None, timeout=None, inside_goal=None
     ) -> NavigationResult:
         """Execute one owned, bounded room/corridor route to a published target."""
         target = get_landmark(landmark)
+        goal = target.navigation_xy if inside_goal is None else finite_goal(inside_goal)
         yaw = target.yaw if yaw is None else yaw
         deadline = self._navigation_deadline(yaw, timeout)
         self._begin_request()
         legs = []
-        result = NavigationResult('FAILED', 'ROUTE_NOT_STARTED', None, target.navigation_xy, None, None, None)
+        result = NavigationResult('FAILED', 'ROUTE_NOT_STARTED', None, goal, None, None, None)
         try:
             ready_deadline = min(deadline, time.monotonic() +
                 self.node.get_parameter('ready_timeout_sec').value)
-            self._wait_ready(*target.navigation_xy, ready_deadline)
+            self._wait_ready(*goal, ready_deadline)
             position = self.get_position()
             while not position.valid and time.monotonic() < ready_deadline:
                 self._check_running()
@@ -529,7 +530,10 @@ class NavigationClient:
                 raise RuntimeError('ROUTE_POSITION_UNAVAILABLE: ' + position.reason)
             initial_epoch, initial_map = position.epoch, position.map_id
             respawns = self._respawn_count()
-            waypoints = plan_landmark_route((position.x, position.y), target.id)
+            waypoints = plan_landmark_route(
+                (position.x, position.y), target.id,
+                inside_goal=goal if inside_goal is not None else None,
+            )
             self.node.log('[landmark route] ' + json.dumps([
                 dict(stage=w.stage, xy=w.xy) for w in waypoints]))
             for index, waypoint in enumerate(waypoints):
@@ -563,13 +567,13 @@ class NavigationClient:
                     raise RuntimeError('LANDMARK_ROUTE_POSITION_OR_SESSION_CHANGED')
                 if waypoint.expected_region and region != waypoint.expected_region:
                     raise RuntimeError('ROUTE_REGION_NOT_CONFIRMED: ' + waypoint.stage)
-            result = replace(result, goal_world=target.navigation_xy,
-                goal_map=result.goal_map if legs and legs[-1]['stage'] == 'landmark' else None,
+            result = replace(result, goal_world=goal,
+                goal_map=result.goal_map if legs and legs[-1]['stage'] in ('landmark', 'room_goal') else None,
                 route=tuple(legs))
         except (RuntimeError, TimeoutError, ValueError) as exc:
             state = ('CANCELED' if isinstance(exc, NavigationCanceled) else
                      'TIMED_OUT' if isinstance(exc, TimeoutError) else 'FAILED')
-            result = replace(result, state=state, reason=str(exc), goal_world=target.navigation_xy,
+            result = replace(result, state=state, reason=str(exc), goal_world=goal,
                              goal_map=None, route=tuple(legs))
         finally:
             with self._state_lock:
@@ -578,10 +582,12 @@ class NavigationClient:
         return result
 
     def go_to_entrance(
-        self, region: Region | str, *, yaw=None, timeout=None
+        self, region: Region | str, *, yaw=None, timeout=None, inside_goal=None
     ) -> NavigationResult:
         """Reach a physical doorway via the shared room/corridor route."""
-        return self.go_to_landmark(get_entrance(region).id, yaw=yaw, timeout=timeout)
+        return self.go_to_landmark(
+            get_entrance(region).id, yaw=yaw, timeout=timeout, inside_goal=inside_goal,
+        )
 
     def _navigation_deadline(self, yaw, timeout):
         if yaw is not None and (type(yaw) not in (int, float) or not math.isfinite(yaw)):
@@ -598,17 +604,21 @@ class NavigationClient:
         with self._state_lock:
             self._last_result = None
 
-    def go_to(self, x, y, yaw=None, timeout=None) -> NavigationResult:
-        """Move directly to a coordinate; no semantic room routing."""
+    def go_to(self, x, y, yaw=None, timeout=None, *, observation_session=None) -> NavigationResult:
+        """Move to world XY, optionally bound to the (epoch, map_id) of a sensor observation."""
         gx, gy = finite_goal([x, y])
         deadline = self._navigation_deadline(yaw, timeout)
         self._begin_request()
         try:
-            return self._go_to_point(gx, gy, yaw, deadline)
+            return self._go_to_point(
+                gx, gy, yaw, deadline, allow_respawn_retry=observation_session is None,
+                observation_session=observation_session,
+            )
         finally:
             self._move_lock.release()
 
-    def _go_to_point(self, gx, gy, yaw, deadline, allow_respawn_retry=True):
+    def _go_to_point(self, gx, gy, yaw, deadline, allow_respawn_retry=True,
+                     observation_session=None):
         goal_id = goal_map = epoch = map_id = None
         result = None
         self._requested_yaw = yaw
@@ -634,6 +644,8 @@ class NavigationClient:
                         raise RuntimeError('LANDMARK_ROUTE_INTERRUPTED_BY_RESPAWN')
                     continue
                 map_id = self._state('localization')[0].get('map_id')
+                if observation_session is not None and (epoch, map_id) != observation_session:
+                    raise RuntimeError('navigation observation is from an old localization session')
                 goal_id = uuid.uuid4().hex
                 with self._state_lock:
                     self._active_id = goal_id
