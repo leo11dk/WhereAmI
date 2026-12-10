@@ -1,0 +1,8 @@
+# Per-run profile, not a change to the shared robot or other missions.
+missions:
+  run: [3]
+  wait_for_space: false
+simulator:
+  # Practice observation pose on the public starting platform (not a jump reset).
+  start_pose: [12.35, 19.90, -90.0]
+  extra_args: [--sensors, custom/mission_3/scan_sensors.yaml]

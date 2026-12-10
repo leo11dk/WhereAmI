@@ -1,0 +1,8 @@
+# Standalone Mission 3 perception preview only.
+sensors:
+  g1:
+    camera:
+      # The settled jump stance tilts the torso forward by about 3 degrees.
+      pitch_deg: 57.0
+      forward_m: 0.0
+      up_m: 0.0
