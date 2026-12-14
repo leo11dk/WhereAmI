@@ -74,3 +74,13 @@ python src/custom/practice/checks/run_checks.py
 
 최초 시작 위치 가정, 리스폰과 SLAM 세션 제한, 문 관측 보정 및 TF 지연 처리 조건은
 상세 안내를 따른다. 구조 정리는 해당 알고리즘이나 대회 정책 학습 요구를 변경하지 않는다.
+
+## Mission 1 and 2 preflight
+
+Use the TA starter's default scenario. From `src/`, start `python main.py --llm-web`.
+For a two-mission check, enter: “Walk to (15.5, 18.0), then find the green cone and stop in front of it.”
+
+The planner sends the coordinate to Mission 1 and the color to Mission 2. G1 continues from its
+current pose between the two steps. `HAIC_PLANNER_URL` defaults to `http://127.0.0.1:11434` and
+`HAIC_PLANNER_MODEL` defaults to `qwen2.5:1.5b`. Use the team's Ollama endpoint and model.
+This branch contains the preflight integration for Missions 1 and 2.
