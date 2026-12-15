@@ -31,8 +31,8 @@ SRC_ROOT = Path(__file__).resolve().parents[2]
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from custom.common.landmark_routes import plan_coordinate_route
-from custom.common.landmarks import ROOM_TYPES, Region, get_entrance
+from custom.common.landmark_routes import RouteWaypoint, plan_coordinate_route
+from custom.common.landmarks import ROOM_TYPES, REGION_BOUNDS, Region, get_entrance
 from custom.common.navigation_client import NavigationClient
 from custom.common.regions import region_at
 from mission_api import FAIL, Mission, MissionResult, run_standalone
@@ -127,14 +127,18 @@ class RoomVLM:
         request = Request(self.url, data=json.dumps(payload).encode(), headers=headers)
         for attempt in range(2):
             try:
-                with urlopen(request, timeout=25.0) as response:
+                with urlopen(request, timeout=120.0) as response:
                     reply = json.load(response)
                 return parse_room_labels(reply["choices"][0]["message"]["content"])
             except HTTPError as exc:
                 if attempt == 0 and 500 <= exc.code < 600:
                     continue
                 raise RuntimeError(f"VLM API returned HTTP {exc.code}") from None
-            except (URLError, TimeoutError):
+            except TimeoutError:
+                raise RuntimeError(
+                    "Mission 4 VLM response timed out after 120 seconds"
+                ) from None
+            except URLError:
                 if attempt == 0:
                     continue
                 raise RuntimeError("Could not reach the Mission 4 VLM endpoint") from None
@@ -183,13 +187,37 @@ class Mission4(Mission):
         goal = (x, door.y)
         position = self._position(session)
         route = plan_coordinate_route((position.x, position.y), goal)
+        # Room-view points lie in the corridor. Traverse between distant views
+        # along the corridor spine instead of cutting diagonally across doors.
+        if (region_at(position.x, position.y) == Region.CORRIDOR.value
+                and region_at(*goal) == Region.CORRIDOR.value
+                and abs(goal[1] - position.y) > 2.0):
+            corridor = REGION_BOUNDS[Region.CORRIDOR]
+            spine_x = (corridor[0] + corridor[1]) / 2
+            spine_route = []
+            if abs(position.x - spine_x) > 0.15:
+                spine_route.append(RouteWaypoint(
+                    'corridor_spine_entry', (spine_x, position.y), Region.CORRIDOR.value
+                ))
+            spine_route.append(RouteWaypoint(
+                'corridor_spine_traverse', (spine_x, goal[1]), Region.CORRIDOR.value
+            ))
+            if abs(goal[0] - spine_x) > 0.15:
+                spine_route.append(RouteWaypoint(
+                    'corridor_viewpoint', goal, Region.CORRIDOR.value
+                ))
+            route = tuple(spine_route)
         # The last two inside waypoints may coincide almost exactly.
         if (len(route) > 1 and route[-2].stage == "enter_destination"
                 and abs(route[-2].xy[0] - x) <= 0.15):
             route = (*route[:-2], route[-1])
         self.log(f"[mission 4] {region.value} viewpoint {goal}")
         for index, waypoint in enumerate(route):
-            self._position(session)
+            current = self._position(session)
+            distance = float(np.hypot(waypoint.xy[0] - current.x,
+                                      waypoint.xy[1] - current.y))
+            # Long corridor legs need time for the robot's slow, stop-confirmed gait.
+            goal_timeout = min(180.0, max(100.0, 45.0 + distance / 0.11))
             # The Mission 2 branch can bind a goal to the observation session.
             session_option = (
                 {"observation_session": session} if self._supports_observation_session else {}
@@ -197,7 +225,7 @@ class Mission4(Mission):
             result = self.navigation.go_to(
                 *waypoint.xy,
                 yaw=0.0 if index == len(route) - 1 else None,
-                timeout=100.0,
+                timeout=goal_timeout,
                 **session_option,
             )
             if not result.succeeded:
