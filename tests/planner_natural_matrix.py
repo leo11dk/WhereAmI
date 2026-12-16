@@ -106,14 +106,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("planner", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--sample", type=int, help="Fresh-model stratified sample size.")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--sample", type=int, help="Fresh-model stratified sample size.")
+    selection.add_argument("--cases", type=Path, help="Run a separate JSON corpus without reuse.")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     spec = spec_from_file_location("planner_under_test", args.planner)
     planner = module_from_spec(spec)
     spec.loader.exec_module(planner)
+    reuse_responses = args.sample is None and args.cases is None
     cases = corpus()
-    if args.sample:
+    if args.cases is not None:
+        cases = json.loads(args.cases.read_text())
+        for case in cases:
+            case.setdefault("group", "holdout")
+    elif args.sample:
         rng = random.Random(1614)
         selected = []
         for group, count in (
@@ -138,12 +145,12 @@ def main():
 
     def tracked_chat(messages, schema, token_limit):
         key = json.dumps([messages, schema, token_limit], sort_keys=True)
-        if args.sample is None and key in cache:
+        if reuse_responses and key in cache:
             stats["exact_response_reuses"] += 1
             return cache[key]
         stats["live_requests"] += 1
         response = call_model(messages, schema, token_limit)
-        if args.sample is None:
+        if reuse_responses:
             cache[key] = response
         return response
 
@@ -177,7 +184,7 @@ def main():
         "passed": passed,
         "failed": len(cases) - passed,
         "seconds": round(time.monotonic() - started, 2),
-        "mode": "uncached live sample" if args.sample else "exact-response reuse",
+        "mode": "exact-response reuse" if reuse_responses else "uncached live calls",
         **stats,
         "groups": groups,
     }

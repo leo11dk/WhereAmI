@@ -101,10 +101,12 @@ EXAMPLES = (
         [(5, None, None), (3, None, None)],
     ),
 )
-NUMBER = re.compile(
-    r"(?<![\w.])[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
-    r"(?:[eE][+-]?[0-9]+)?(?!\w|\.[0-9])"
-)
+WORLD_NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+NUMBER = re.compile(rf"(?<![\w.]){WORLD_NUMBER}(?!\w|\.[0-9])")
+PARENTHESIZED_NUMBER = re.compile(r"\(\s*(?:[+-]?(?:[0-9]|\.[0-9])|,)[^()]*\)")
+WORLD_PAIR = re.compile(rf"\(\s*({WORLD_NUMBER})\s*,\s*({WORLD_NUMBER})\s*\)")
+ROOM_SURVEY = re.compile(r"\b(?:identify|inspect|classify|survey)\b.*\brooms?\b", re.I)
+CLASSROOM_DELIVERY = re.compile(r"\b(?:deliver|carry|take|bring)\b.*\bpencil\b.*\bclassroom\b", re.I)
 SEQUENCE_BREAK = re.compile(
     r"(?<=[.!?])\s+|;\s*|(?:,\s*|\s+)(?:and\s+)?"
     r"(?:then|next|finally|after that)\s+(?!(?:north|middle|south)\b)",
@@ -287,6 +289,9 @@ def _parse_steps(content: str, instruction: str) -> list[int | tuple[int, dict]]
         raise ValueError("A plan can contain at most six mission steps.")
 
     instruction_numbers = [float(match.group()) for match in NUMBER.finditer(instruction)]
+    world_pairs = [
+        [float(value) for value in match.groups()] for match in WORLD_PAIR.finditer(instruction)
+    ]
     instruction_words = set(re.findall(r"[a-z]+", instruction.lower()))
     named_missions = {
         int(number)
@@ -301,7 +306,7 @@ def _parse_steps(content: str, instruction: str) -> list[int | tuple[int, dict]]
         if type(mission) is not int or not 1 <= mission <= 6:
             raise ValueError(f"Invalid mission number: {mission!r}.")
         if mission == 1:
-            goal = step.get("goal")
+            goal = world_pairs[0] if len(world_pairs) == 1 else step.get("goal")
             if not isinstance(goal, list) or len(goal) != 2 or not all(
                 type(value) in (int, float) and math.isfinite(value) for value in goal
             ):
@@ -405,12 +410,31 @@ def plan(instruction: str) -> list:
         return _competition_plan(instruction)
 
     # Bind clear time clauses before asking the model to interpret each action.
-    clauses = [
-        action for clause in SEQUENCE_BREAK.split(instruction) if clause.strip()
-        for action in _order_clause(clause.strip())
-    ]
+    clauses = []
+    for fragment in SEQUENCE_BREAK.split(instruction):
+        if not fragment.strip():
+            continue
+        for clause in _order_clause(fragment.strip()):
+            if (
+                clauses
+                and ROOM_SURVEY.search(clauses[-1])
+                and not CLASSROOM_DELIVERY.search(clauses[-1])
+                and CLASSROOM_DELIVERY.search(clause)
+                and _single_action(clauses[-1]) == _single_action(clause) == 4
+            ):
+                # Room identification and pencil delivery together form mission 4.
+                clauses[-1] = f"{clauses[-1].rstrip('.!?')} and {clause}"
+            else:
+                clauses.append(clause)
     if len(clauses) > 6:
         raise ValueError("A plan can contain at most six mission steps.")
+    for clause in clauses:
+        if ACTION_CUES[1].search(clause) and any(
+            WORLD_PAIR.fullmatch(match.group()) is None
+            for match in PARENTHESIZED_NUMBER.finditer(clause)
+        ):
+            raise ValueError("Mission 1 requires a complete (x, y) coordinate pair.")
+
     steps = []
     for clause in clauses:
         clause_steps = _natural_steps(clause)
