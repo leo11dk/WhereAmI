@@ -66,6 +66,16 @@ class BallEstimates:
         return self
 
 
+def close_tap_target(ball, normal, axis, gap, lateral):
+    """Use sideward motion to limit the final sync60 tap's goalward advance."""
+    direction = -np.asarray(normal)
+    expected_advance = .62
+    goalward = np.clip((gap - 1.24) / expected_advance, .42, 1.)
+    sideways = math.sqrt(1. - goalward * goalward)
+    steer_infield = -1. if lateral >= 0. else 1.
+    return np.asarray(ball) + 2. * (goalward * direction + steer_infield * sideways * np.asarray(axis))
+
+
 def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
               front_m=.155,left_m=-.10,heading_bias_deg=15.,position_tolerance_m=.006,
               progress=None,stop_requested=None,fine_pulses=False):
@@ -80,6 +90,7 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
     def emit(stage,**values):
         if progress:progress(dict(stage=stage,touches=len(rows),sim_time=float(estimates.clock),**values))
     visual = getattr(node, '_sensor_behaviour', None)
+    close_shots = visual is not None and node.params.get('close_shots', False)
     for index in range(max_touches):
         if stop_requested and stop_requested():reason='stop_requested';break
         if time.monotonic()>deadline or estimates.clock-start>max_seconds:reason='transport_timeout';break
@@ -93,11 +104,13 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
                 new_goal,new_target=visual.goal_geometry()
                 if np.linalg.norm(new_goal-goal)>.1:emit('refresh_observed_goal_geometry',goal_xy=new_goal.tolist())
                 goal[:]=new_goal;target[:]=new_target
-            node._sensor_behaviour.prepare_approach(goal)
+            if not close_shots:
+                visual.prepare_approach(goal)
         _,root,ball,yaw=node._prepare_alignment().snapshot()
         p=ball['p'][:2].copy();direction=goal-target;direction/=np.linalg.norm(direction)
         remaining=float((target-p)@direction)
         cross=float(np.linalg.norm((p-target)-((p-target)@direction)*direction))
+        tap_goal = goal
         # The repeat study uses a visually measured 1.5 m staging plane.
         # A second 60 cm touch when already in range risks hitting the keeper.
         # Practice-only short sequence. It never counts as reaching the shot region.
@@ -115,7 +128,8 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
             g = visual.status.get('goal') or {}
             lateral = float((p-target) @ np.array([direction[1],-direction[0]]))
             gap = 1.5 + remaining
-            action = window(gap,lateral,g.get('width',0.))
+            limits = dict(min_gap=1.02, max_gap=1.52) if close_shots else {}
+            action = window(gap, lateral, g.get('width', 0.), **limits)
             emit('shot_window',estimated_gap_m=gap,lateral_m=lateral,decision=action)
             if action == 'shoot':
                 node._shot_geometry = gap, lateral
@@ -126,6 +140,10 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
             if action != 'advance':
                 reason=action
                 break
+            if close_shots and gap < 1.94:
+                tap_goal = close_tap_target(p, g['normal'], g['axis'], gap, lateral)
+                emit('shorten_goalward_advance', gap_m=gap, lateral_m=lateral,
+                     tap_target_xy=tap_goal.tolist())
         elif getattr(node,'params',{}).get('tap_shot_band',False):
             if remaining < -.2:
                 reason='overshot_pre_shot_region'
@@ -139,6 +157,8 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
             succeeded=True
             reason='pre_shot_region_reached'
             break
+        if close_shots:
+            visual.prepare_approach(tap_goal)
         from .tap_stance import measure_stance, stance_ok, step_back
         bounds=getattr(node,'params',{}).get('tap_stance_bounds')
         if bounds and not getattr(node,'_sensor_behaviour',None):
@@ -150,9 +170,9 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
         for attempt in range(4):
             emit('align_for_tap',remaining_m=remaining,attempt=attempt,scan_tracking=track_strike)
             try:
-                a=node.align_for_kick(goal_xy=goal,front_m=front_m,left_m=left_m,heading_bias_deg=heading_bias_deg,
+                a=node.align_for_kick(goal_xy=tap_goal,front_m=front_m,left_m=left_m,heading_bias_deg=heading_bias_deg,
                     position_tolerance_m=position_tolerance_m,yaw_tolerance_deg=1.,max_seconds=35.,
-                    fine_pulses=fine_pulses,strike=track_strike)
+                    fine_pulses=fine_pulses,strike=track_strike,follow_goal=tap_goal is goal)
             except RuntimeError as error:
                 if not track_strike or str(error) != 'strike_track_requires_observation':
                     raise
@@ -160,7 +180,7 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
                 if attempt == 3:
                     break
                 visual.ensure_ball(after=float(estimates.clock) - 1.)
-                visual.prepare_approach(goal)
+                visual.prepare_approach(tap_goal)
                 continue
             event['alignment']=asdict(a)
             if not a.succeeded:

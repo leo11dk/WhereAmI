@@ -67,7 +67,7 @@ class KickAlignmentController:
         return t,root,ball,yaw
 
     def align(self, *, goal_xy, front_m=.30, left_m=-.15, heading_bias_deg=4.2,
-              position_tolerance_m=.02, yaw_tolerance_deg=2., max_seconds=35., fine_pulses=False, strike=False):
+              position_tolerance_m=.02, yaw_tolerance_deg=2., max_seconds=35., fine_pulses=False, strike=False, follow_goal=True):
         if min(position_tolerance_m,yaw_tolerance_deg,max_seconds)<=0:raise ValueError('Positive limits required')
         snapshot = (lambda: self.snapshot(strike=True)) if strike else self.snapshot
         self.trace=[];start,root,ball,yaw=snapshot();t=start
@@ -79,7 +79,7 @@ class KickAlignmentController:
                 if t-start>max_seconds:break
                 visual = getattr(self.node, '_sensor_behaviour', None)
                 aim = goal_xy
-                if strike and visual and self.node.params.get('follow_registered_goal'):
+                if strike and follow_goal and visual and self.node.params.get('follow_registered_goal'):
                     aim = visual.registered_goal(t, goal_xy)
                 xy,heading=kick_pose(ball['p'][:2],aim,front_m,left_m,heading_bias_deg)
                 c,s=math.cos(yaw),math.sin(yaw)

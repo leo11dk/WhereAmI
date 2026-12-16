@@ -4,13 +4,13 @@ import time
 import numpy as np
 
 
-def window(gap, lateral, width):
+def window(gap, lateral, width, *, min_gap=1.12, max_gap=1.85):
     """Stop advancing once a shot is feasible, even off the centreline."""
     if not all(map(math.isfinite, (gap, lateral, width))) or not 4.55 < width < 5.45:
         return 'invalid_goal_geometry'
-    if gap > 1.85:
+    if gap > max_gap:
         return 'advance'
-    if gap < 1.12:
+    if gap < min_gap:
         return 'too_close_to_keeper'
     # Reserve space by both posts and avoid a steep turn into the ball.
     if abs(lateral) > min(width / 2 - .80, (gap + .5) * math.tan(math.radians(40))):
@@ -18,10 +18,10 @@ def window(gap, lateral, width):
     return 'shoot'
 
 
-def fit_motion(rows, goal, now):
+def fit_motion(rows, goal, now, *, min_samples=10, min_span=6.):
     """Fit visible keeper positions, allowing gaps when it leaves the FOV."""
     rows = [row for row in rows if 0 <= now - row['t'] < 18.]
-    if len(rows) < 10 or now - rows[-1]['t'] > 1.8 or rows[-1]['t'] - rows[0]['t'] < 6.:
+    if len(rows) < min_samples or now - rows[-1]['t'] > 1.8 or rows[-1]['t'] - rows[0]['t'] < min_span:
         return None
     ts = np.array([row['t'] for row in rows]) - now
     points = np.array([row['center'][:2] for row in rows])
@@ -41,10 +41,10 @@ def fit_motion(rows, goal, now):
     return frequencies[k], coefficients[k], float(errors[k])
 
 
-def opening(fit, lane, delay=(8.12, 8.72)):
+def opening(fit, lane, delay=(8.12, 8.72), *, offset=0.):
     omega, coef, error = fit
     # Prior ROS measurements: foot contact near 7.97 s, keeper entry near 8.26 s.
-    dt = np.linspace(*delay, 25)
+    dt = np.linspace(*delay, 25) + offset
     path = np.sin(omega * dt) * coef[0] + np.cos(omega * dt) * coef[1] + coef[2]
     clearance = float(np.min(np.abs(path - lane)))
     return dict(period_estimate_s=float(2*np.pi/omega), rmse_m=error, lane_m=lane,
@@ -103,7 +103,7 @@ def rolling_time(distance, speed, deceleration=.60):
     return 2 * distance / (speed + math.sqrt(discriminant))
 
 
-def crossing(goal, keeper_rows, ball_xy, now):
+def crossing(goal, keeper_rows, ball_xy, now, *, close=False):
     """Infer the swing-to-crossing interval and shot lane from RGB-D geometry."""
     center = np.asarray(goal['center'])
     normal = np.asarray(goal['normal'])
@@ -125,11 +125,65 @@ def crossing(goal, keeper_rows, ball_xy, now):
     run = gap - plane
     projection = (gap + .5) / math.hypot(gap + .5, lateral)
     lane = lateral * (plane + .5) / (gap + .5)
-    entry = rolling_time((run - .23) / projection, 2.08)
-    exit = rolling_time((run + .23) / projection, 1.78)
+    near_edge, far_edge, lower_speed = (.33, .26, 1.46) if close else (.23, .23, 1.78)
+    entry = rolling_time((run - near_edge) / projection, 2.08)
+    exit = rolling_time((run + far_edge) / projection, lower_speed)
     if entry is None or exit is None:
         return None
     return lane, [7.94 + entry, 8.04 + exit], gap, plane
+
+
+def capture_keeper(visual, *, max_seconds=5.5):
+    """Observe motion before moving into the narrow near-goal camera view."""
+    start, _, _ = visual.root()
+    deadline = time.monotonic() + 75.
+    while time.monotonic() < deadline:
+        visual.node.stop()
+        now, _, _ = visual.root()
+        if now - start > max_seconds:
+            break
+        status = visual.status
+        rows, goal = status.get('keeper', []), status.get('goal')
+        anchor = keeper_anchor(rows, goal, now) if goal else None
+        if anchor is not None and now - start >= .55:
+            tested = remembered_forecast(anchor, now + 25.)
+            if tested is not None:
+                visual.emit('remember_keeper_trajectory', sim_time=now, samples=len(rows),
+                            forecast_disagreement_m=tested[2])
+                return anchor
+        visual.wait(.05)
+    return None
+
+
+def keeper_anchor(rows, goal, now):
+    rows = [row for row in rows if 0 <= now - row['t'] < 18.]
+    if len(rows) < 14 or now - rows[-1]['t'] > 1.8:
+        return None
+    reference = rows[-1]['t']
+    middle = fit_motion(rows, goal, reference)
+    odd = fit_motion(rows[1::2], goal, reference, min_samples=6, min_span=5.)
+    even = fit_motion(rows[::2], goal, reference, min_samples=6, min_span=5.)
+    if any(fit is None or fit[2] > .11 for fit in (middle, odd, even)):
+        return None
+    return reference, (middle, odd, even), rows
+
+
+def remembered_forecast(anchor, now):
+    if anchor is None:
+        return None
+    reference, (middle, odd, even), rows = anchor
+    age = now - reference
+    if not 0 <= age <= 33.:
+        return None
+    future = age + np.linspace(8., 10.2, 23)
+    predictions = [
+        coef[0] * np.sin(omega * future) + coef[1] * np.cos(omega * future) + coef[2]
+        for omega, coef, _ in (odd, even)
+    ]
+    disagreement = float(np.max(np.abs(predictions[0] - predictions[1])))
+    if disagreement > .27:
+        return None
+    return middle, reference, disagreement, rows
 
 
 def wait_for_calibrated_opening(visual, node, max_seconds):
@@ -137,6 +191,8 @@ def wait_for_calibrated_opening(visual, node, max_seconds):
     deadline = time.monotonic() + 235
     visual.emit('observe_keeper_and_wait_for_opening')
     last_logged = start - 2.
+    remember = node.params.get('keeper_memory', False)
+    anchor = getattr(visual, 'keeper_anchor', None) if remember else None
     while time.monotonic() < deadline:
         node.stop()
         now, _, _ = visual.root()
@@ -147,18 +203,29 @@ def wait_for_calibrated_opening(visual, node, max_seconds):
         ball = status.get('ball_position')
         rows = status.get('keeper', [])
         fit = fit_motion(rows, goal, now) if goal else None
-        if fit is not None and ball is not None:
-            geometry = crossing(goal, rows, ball[:2], now)
+        if remember and goal is not None:
+            recent_anchor = keeper_anchor(rows, goal, now)
+            if remembered_forecast(recent_anchor, now + 8.) is not None:
+                anchor = recent_anchor
+        forecast = (fit, now, 0., rows) if fit is not None else remembered_forecast(anchor, now)
+        if forecast is not None and ball is not None and goal is not None:
+            fit, reference, disagreement, geometry_rows = forecast
+            geometry = crossing(
+                goal, geometry_rows, ball[:2], reference, close=node.params.get('close_shots', False)
+            )
             if geometry is not None:
                 lane, delay, gap, plane = geometry
-                result = opening(fit, lane, delay)
+                result = opening(fit, lane, delay, offset=now-reference)
+                result['forecast_age_s'] = now - reference
+                result['forecast_disagreement_m'] = disagreement
                 if now - last_logged >= 1.:
                     visual.emit('shot_timing_candidate', sim_time=now, gap_m=gap,
                                 keeper_plane_m=plane, **result)
                     last_logged = now
-                if result['predicted_min_separation_m'] >= .90:
+                margin = .90 if now == reference else 1.02 + disagreement
+                if result['predicted_min_separation_m'] >= margin:
                     return dict(source='RGB-D trajectory and measured flight distance',
-                                observation_stamp=rows[-1]['t'], decision_time=now,
+                                observation_stamp=geometry_rows[-1]['t'], decision_time=now,
                                 gap_m=gap, keeper_plane_m=plane, **result)
         visual.wait(.05)
     raise TimeoutError('No observed keeper opening across the distance-adjusted crossing interval')

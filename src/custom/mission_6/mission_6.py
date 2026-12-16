@@ -109,13 +109,15 @@ class Mission6(Mission):
 
     def finish_shot(self, *, goal_xy, progress=None, shoot_when=None, stages=None):
         from dataclasses import asdict
-        from .shot_window import placement
+        from .shot_window import placement, capture_keeper
+        from .tap_stance import measure_stance, stance_ok, step_back
 
         stages = {} if stages is None else stages
         visual = getattr(self, '_sensor_behaviour', None)
         front = self.params.get('shot_front_m')
         left = self.params.get('shot_left_m', -.15)
         tolerance = self.params.get('shot_settled_tolerance_m', .022)
+        stance_bounds = self.params.get('shot_stance_bounds')
         options = {} if front is None else dict(front_m=front, position_tolerance_m=.015)
         if 'shot_left_m' in self.params:
             options['left_m'] = left
@@ -128,6 +130,8 @@ class Mission6(Mission):
             if refresh_observation:
                 now, _, _ = visual.root()
                 visual.ensure_ball(after=now-1., maximum_age=1.)
+                if self.params.get('keeper_memory'):
+                    visual.keeper_anchor = capture_keeper(visual)
                 refresh_observation = False
             emit('align_for_shot')
             try:
@@ -147,6 +151,14 @@ class Mission6(Mission):
                 return dict(succeeded=False,stages=stages)
             emit('one_second_pause');stages['pause']=self.hold_still(seconds=1.)
             if not stages['pause']['succeeded']:return dict(succeeded=False,stages=stages)
+            if visual is not None and stance_bounds:
+                stance = measure_stance(visual, stages['pause']['end_sim_sec'])
+                accepted = stance_ok(stance, stance_bounds)
+                emit('shot_stance_check', observation=stance, accepted=accepted, attempt=attempt)
+                if not accepted:
+                    if stance is None or attempt == 2 or not step_back(visual, attempt):
+                        return dict(succeeded=False, reason='shot_stance_unstable', stages=stages)
+                    continue
             if shoot_when and not self.params.get('balance_probe_taps'):
                 emit('wait_for_shot');stages['shot_wait']=shoot_when(self)
             if visual is None:
@@ -161,9 +173,15 @@ class Mission6(Mission):
                 continue
             check['accepted']=(abs(check['front_m']-(.30 if front is None else front))<=tolerance and
                                abs(check['left_m']-left)<=tolerance and abs(check['yaw_error_deg'])<=3.)
+            if stance_bounds:
+                check['stance_accepted'] = stance_ok(check['stance'], stance_bounds)
+                check['accepted'] = check['accepted'] and check['stance_accepted']
             stages.setdefault('shot_checks',[]).append(check)
             if progress:progress(dict(stage='shot_check',attempt=attempt,**check,**stages.get('shot_wait',{})))
             if check['accepted']:break
+            if stance_bounds and not check['stance_accepted'] and attempt < 2:
+                if not step_back(visual, attempt):
+                    return dict(succeeded=False, reason='shot_stance_unstable', stages=stages)
         else:
             return dict(succeeded=False,reason='unstable_shot_alignment',stages=stages)
         emit('shoot');kick=self.kick(wall_timeout=360.);stages['kick']=asdict(kick)
@@ -186,9 +204,12 @@ class Mission6(Mission):
                 'tap_stance_bounds': (0.18, 0.245),
                 'use_shot_window': True,
                 'scan_tap_alignment': True,
-                'shot_front_m': .292,
+                'close_shots': True,
+                'keeper_memory': True,
+                'shot_front_m': .282,
                 'shot_left_m': -.17,
-                'shot_settled_tolerance_m': .016,
+                'shot_settled_tolerance_m': .014,
+                'shot_stance_bounds': (0.18, 0.245),
             }
             for name, value in defaults.items():
                 self.params.setdefault(name, value)
