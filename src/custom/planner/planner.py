@@ -200,12 +200,13 @@ def _request_plan(instruction: str, schema: dict = PLAN_SCHEMA) -> str:
 
 def _ollama_chat(messages: list[dict], schema: dict, token_limit: int) -> str:
     base_url = os.environ.get("HAIC_PLANNER_URL", "http://127.0.0.1:11434")
-    model = os.environ.get("HAIC_PLANNER_MODEL", "qwen2.5:1.5b")
+    model = os.environ.get("HAIC_PLANNER_MODEL", "qwen3.5:4b")
     payload = {
         "model": model,
         "messages": messages,
         "format": schema,
         "stream": False,
+        "think": False,
         "options": {"temperature": 0, "num_predict": token_limit},
     }
     request = Request(

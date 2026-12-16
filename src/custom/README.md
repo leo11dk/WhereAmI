@@ -81,6 +81,9 @@ Use the TA starter's default scenario. From `src/`, start `python main.py --llm-
 For a two-mission check, enter: “Walk to (15.5, 18.0), then find the green cone and stop in front of it.”
 
 The planner sends the coordinate to Mission 1 and the color to Mission 2. G1 continues from its
-current pose between the two steps. `HAIC_PLANNER_URL` defaults to `http://127.0.0.1:11434` and
-`HAIC_PLANNER_MODEL` defaults to `qwen2.5:1.5b`. Use the team's Ollama endpoint and model.
-This branch contains the preflight integration for Missions 1 and 2.
+current pose between the two steps. For the final prompt, describe the actions in a prose
+paragraph without mission numbers. Supply only the authorized waypoint and target cone color.
+
+`HAIC_PLANNER_URL` defaults to `http://127.0.0.1:11434` and `HAIC_PLANNER_MODEL`
+defaults to `qwen3.5:4b`, the model observed on the team notebook. Set both variables
+to match the team's Ollama service if it uses a different address or model.
