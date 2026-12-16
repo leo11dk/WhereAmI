@@ -107,11 +107,21 @@ NUMBER = re.compile(
 )
 SEQUENCE_BREAK = re.compile(
     r"(?<=[.!?])\s+|;\s*|(?:,\s*|\s+)(?:and\s+)?"
-    r"(?:then|next|finally|after that)\s+",
+    r"(?:then|next|finally|after that)\s+(?!(?:north|middle|south)\b)",
     re.I,
 )
 FRONTED_ORDER = re.compile(r"^(before|after)\s+(.+?),\s*(?=[a-z])(.+)$", re.I)
 INFIX_ORDER = re.compile(r"^(.+?)\b(before|after)\s+(.+)$", re.I)
+ROOM_DIRECTION = re.compile(r"\b(north|south)\s*-?\s*to\s*-?\s*(north|south)\b", re.I)
+ROOM_SEQUENCE = re.compile(
+    r"\b(north|middle|south)(?:\s+room)?\s*(?:,\s*|\s+then\s+)"
+    r"(north|middle|south)(?:\s+room)?\s*(?:,\s*|\s+and\s+|\s+then\s+)"
+    r"(?:and\s+|then\s+)?(north|middle|south)\b",
+    re.I,
+)
+NON_MOVEMENT_REQUEST = re.compile(
+    r"\bwithout\s+(?:moving|walking|delivering|doing anything)\b", re.I
+)
 ACTION_CUES = {
     1: re.compile(r"\b(?:walk(?:ing|ed|s)?|mov(?:e|es|ed|ing)|point|coordinates?)\b", re.I),
     2: re.compile(r"\bcone\b", re.I),
@@ -369,12 +379,28 @@ def _natural_steps(instruction: str) -> list:
         return validate(_ollama_chat(messages, schema, 256))
 
 
+def _room_visit_order(instruction: str) -> list[str] | None:
+    if match := ROOM_SEQUENCE.search(instruction):
+        order = [position.lower() for position in match.groups()]
+        if len(set(order)) != 3:
+            raise ValueError("The room visit order must contain three different room positions.")
+        return order
+    if match := ROOM_DIRECTION.search(instruction):
+        start, end = (position.lower() for position in match.groups())
+        if start == end:
+            raise ValueError("Choose a room sweep from one end to the other.")
+        return [start, "middle", end]
+    return None
+
+
 def plan(instruction: str) -> list:
     """Return ordered mission numbers (1-6) or (number, params) pairs."""
 
     instruction = instruction.strip()
     if not instruction:
         raise ValueError("Enter an English mission instruction.")
+    if NON_MOVEMENT_REQUEST.search(instruction):
+        raise ValueError("The instruction does not authorize the requested robot movement.")
     if instruction.startswith(COMPETITION_PREFIX):
         return _competition_plan(instruction)
 
@@ -387,7 +413,14 @@ def plan(instruction: str) -> list:
         raise ValueError("A plan can contain at most six mission steps.")
     steps = []
     for clause in clauses:
-        steps.extend(_natural_steps(clause))
+        clause_steps = _natural_steps(clause)
+        room_order = _room_visit_order(clause) if 4 in clause_steps else None
+        if room_order is not None:
+            clause_steps = [
+                (4, {"room_order": room_order}) if mission == 4 else mission
+                for mission in clause_steps
+            ]
+        steps.extend(clause_steps)
     if len(steps) > 6:
         raise ValueError("A plan can contain at most six mission steps.")
     return steps
