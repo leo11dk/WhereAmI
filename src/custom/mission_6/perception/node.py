@@ -21,6 +21,7 @@ from .tap_tracking import TapTracking
 from .strike_tracking import StrikeTracking
 from .strike_scan import make_anchor, estimate
 from .goal_tracking import GoalTrack
+from .ball_association import BallAssociation
 from haic_navigation.geometry import scan_points
 from tf2_ros import TransformException
 from .geometry import spheres,goal_posts,keeper,fit_floor
@@ -42,6 +43,7 @@ class SoccerPerception(Node):
   self.rgb=self.depth=self.info=self.odom=None;self.rgbs=deque(maxlen=10);self.depths=deque(maxlen=10);self.attitude=None;self.imu_stamp=None;self.gyro=np.zeros(3)
   self.root=None;self.history=deque(maxlen=2000);self.last_frame=-1.;self.last_goal=None;self.goal_hits=0;self.goal_candidate=None;self.view_range=3.2
   self.ball=None;self.ball_last=None;self.ball_observed=None;self.ball_velocity=np.zeros(3)
+  self.ball_association=BallAssociation()
   self.goal=None;self.keeper_history=deque(maxlen=120);self.needs_reacquire=True;self.last_motion=-1.
   self.tap_stance=None
   self.tracking=TapTracking(output)
@@ -96,7 +98,7 @@ class SoccerPerception(Node):
       ball=local(self.ball) if self.ball is not None else None,
       goal=local(self.goal['center']) if self.goal is not None else None)
     self.ball=self.ball_last=self.ball_observed=self.goal=self.goal_candidate=None;self.goal_hits=0;self.last_goal=None
-    self.keeper_history.clear();self.goal_track=None;self.reset_strike_tracking()
+    self.keeper_history.clear();self.goal_track=None;self.ball_association.reset();self.reset_strike_tracking()
     self.root=None;self.odom=None;self.history.clear();self.rgbs.clear();self.depths.clear();self.needs_reacquire=True
   self.odom_status=d
  def on_imu(self,m):
@@ -118,6 +120,7 @@ class SoccerPerception(Node):
     with self.lock:
      self.needs_reacquire=True
      self.last_motion=float(d['start_sim_sec'])+float(d.get('duration_sec',0.))
+     if hasattr(self, 'ball_association'):self.ball_association.reset()
      if hasattr(self, 'strike_tracking'):
       self.reset_strike_tracking()
      if d.get('motion')=='tap' and self.tracking.pause(self.buffer,float(d['start_sim_sec']),float(d['duration_sec'])):
@@ -270,8 +273,7 @@ class SoccerPerception(Node):
     self.counts['images']+=1
     if balls:
      point=camera_rotation@np.array(balls[0]['center'])+camera_position
-     association_limit=.90 if self.needs_reacquire else .35
-     if abs(point[2]-.11)<.08 and (self.ball is None or np.linalg.norm(point[:2]-self.ball[:2])<association_limit):
+     if self.ball_association.accept(point,ts,self.ball,self.ball_observed,self.needs_reacquire,balls[0]):
       if self.ball_last is not None and 0<ts-self.ball_last[0]<.5:
        v=(point-self.ball_last[1])/(ts-self.ball_last[0]);self.ball_velocity=.35*v+.65*self.ball_velocity
       else:self.ball_velocity[:]=0.
