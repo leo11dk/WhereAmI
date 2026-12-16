@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import math
 import os
@@ -52,6 +53,9 @@ Close the steps array immediately after the last requested mission.
 5: Use the Panda arm to place the pencil into the pencil holder.
 6: Score a soccer goal by putting the ball into the net.
 
+Placing a pencil into a holder with the arm is different from carrying a pencil
+to the classroom. Do not report a walk-to-coordinate step for either action.
+
 Use null for goal and color when they do not apply or the instruction omits them.
 Use an empty steps array if the requested actions or their order cannot be determined.
 Keep every explicitly requested step. Do not infer additional missions, coordinates, or colors.
@@ -79,11 +83,13 @@ EXAMPLES = (
         ],
     ),
     (
-        "Do mission 2 for the orange cone, then missions 5, 3 and 4. "
-        "Next do mission 1 at (14.8, 12.5). Finish with mission 6.",
+        "Use the Panda arm to place the wooden pencil into its holder.",
+        [(5, None, None)],
+    ),
+    (
+        "Identify the rooms and deliver a pencil to the classroom.",
         [
-            (2, None, "orange"), (5, None, None), (3, None, None),
-            (4, None, None), (1, [14.8, 12.5], None), (6, None, None),
+            (4, None, None),
         ],
     ),
     (
@@ -99,6 +105,21 @@ NUMBER = re.compile(
     r"(?<![\w.])[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
     r"(?:[eE][+-]?[0-9]+)?(?!\w|\.[0-9])"
 )
+SEQUENCE_BREAK = re.compile(
+    r"(?<=[.!?])\s+|;\s*|(?:,\s*|\s+)(?:and\s+)?"
+    r"(?:then|next|finally|after that)\s+",
+    re.I,
+)
+FRONTED_ORDER = re.compile(r"^(before|after)\s+(.+?),\s*(?=[a-z])(.+)$", re.I)
+INFIX_ORDER = re.compile(r"^(.+?)\b(before|after)\s+(.+)$", re.I)
+ACTION_CUES = {
+    1: re.compile(r"\b(?:walk(?:ing|ed|s)?|mov(?:e|es|ed|ing)|point|coordinates?)\b", re.I),
+    2: re.compile(r"\bcone\b", re.I),
+    3: re.compile(r"\b(?:cliff|gaps?|chasm|ravine)\b", re.I),
+    4: re.compile(r"\b(?:classroom|rooms)\b", re.I),
+    5: re.compile(r"\b(?:panda|franka|holder|gripper)\b", re.I),
+    6: re.compile(r"\b(?:soccer|football|net|score|scoring|kick)\b", re.I),
+}
 MISSION_NUMBERS = re.compile(
     r"\bmissions?\s+([1-6](?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)[1-6])*)\b",
     re.I,
@@ -165,7 +186,7 @@ Apply this reasoning to the new command. Copy its own coordinates and color.
 """
 
 
-def _request_plan(instruction: str) -> str:
+def _request_plan(instruction: str, schema: dict = PLAN_SCHEMA) -> str:
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     for example, steps in EXAMPLES:
         messages.append({"role": "user", "content": example})
@@ -174,7 +195,7 @@ def _request_plan(instruction: str) -> str:
                       for mission, goal, color in steps]
         })})
     messages.append({"role": "user", "content": instruction})
-    return _ollama_chat(messages, PLAN_SCHEMA, 512)
+    return _ollama_chat(messages, schema, 512)
 
 
 def _ollama_chat(messages: list[dict], schema: dict, token_limit: int) -> str:
@@ -274,8 +295,11 @@ def _parse_steps(content: str, instruction: str) -> list[int | tuple[int, dict]]
                 type(value) in (int, float) and math.isfinite(value) for value in goal
             ):
                 raise ValueError("Mission 1 requires two finite world coordinates.")
-            if not all(instruction_numbers.count(value) >= goal.count(value) for value in goal):
-                raise ValueError("Mission 1 coordinates must appear in the instruction.")
+            if not any(
+                instruction_numbers[i:i + 2] == goal
+                for i in range(len(instruction_numbers) - 1)
+            ):
+                raise ValueError("Mission 1 coordinates must appear in x, y order in the instruction.")
             plan_steps.append((mission, {"goal": goal}))
         elif mission == 2:
             color = step.get("color")
@@ -289,6 +313,61 @@ def _parse_steps(content: str, instruction: str) -> list[int | tuple[int, dict]]
     return plan_steps
 
 
+def _single_action(instruction: str) -> int | None:
+    actions = [
+        mission for mission, cue in ACTION_CUES.items()
+        if cue.search(instruction)
+        and (mission != 1 or len(NUMBER.findall(instruction)) >= 2)
+    ]
+    return actions[0] if len(actions) == 1 else None
+
+
+def _order_clause(clause: str) -> tuple[str, ...]:
+    fronted = FRONTED_ORDER.fullmatch(clause)
+    infix = INFIX_ORDER.fullmatch(clause) if fronted is None else None
+    if fronted:
+        relation, mentioned_first, mentioned_second = fronted.groups()
+        first, second = (mentioned_second, mentioned_first) if relation.lower() == "before" else (
+            mentioned_first, mentioned_second
+        )
+    elif infix:
+        mentioned_first, relation, mentioned_second = infix.groups()
+        first, second = (mentioned_first, mentioned_second) if relation.lower() == "before" else (
+            mentioned_second, mentioned_first
+        )
+    else:
+        return (clause,)
+    if _single_action(first) is None or _single_action(second) is None:
+        return (clause,)
+    return first.strip(), second.strip()
+
+
+def _natural_steps(instruction: str) -> list:
+    schema = PLAN_SCHEMA
+    action = _single_action(instruction)
+    if action is not None:
+        schema = deepcopy(PLAN_SCHEMA)
+        steps = schema["properties"]["steps"]
+        steps.update(minItems=1, maxItems=1)
+        steps["items"]["properties"]["mission"]["enum"] = [action]
+
+    def validate(content):
+        steps = _parse_steps(content, instruction)
+        if action is not None:
+            if len(steps) != 1 or (steps[0][0] if isinstance(steps[0], tuple) else steps[0]) != action:
+                raise ValueError("The planner returned an action that does not match the instruction.")
+        return steps
+
+    try:
+        return validate(_request_plan(instruction, schema))
+    except ValueError:
+        messages = [
+            {"role": "system", "content": RETRY_PROMPT},
+            {"role": "user", "content": instruction},
+        ]
+        return validate(_ollama_chat(messages, schema, 256))
+
+
 def plan(instruction: str) -> list:
     """Return ordered mission numbers (1-6) or (number, params) pairs."""
 
@@ -297,14 +376,20 @@ def plan(instruction: str) -> list:
         raise ValueError("Enter an English mission instruction.")
     if instruction.startswith(COMPETITION_PREFIX):
         return _competition_plan(instruction)
-    try:
-        return _parse_steps(_request_plan(instruction), instruction)
-    except ValueError:
-        messages = [
-            {"role": "system", "content": RETRY_PROMPT},
-            {"role": "user", "content": instruction},
-        ]
-        return _parse_steps(_ollama_chat(messages, PLAN_SCHEMA, 256), instruction)
+
+    # Bind clear time clauses before asking the model to interpret each action.
+    clauses = [
+        action for clause in SEQUENCE_BREAK.split(instruction) if clause.strip()
+        for action in _order_clause(clause.strip())
+    ]
+    if len(clauses) > 6:
+        raise ValueError("A plan can contain at most six mission steps.")
+    steps = []
+    for clause in clauses:
+        steps.extend(_natural_steps(clause))
+    if len(steps) > 6:
+        raise ValueError("A plan can contain at most six mission steps.")
+    return steps
 
 
 if __name__ == "__main__":
