@@ -26,6 +26,7 @@ def fit_motion(rows, goal, now):
     ts = np.array([row['t'] for row in rows]) - now
     points = np.array([row['center'][:2] for row in rows])
     x = (points - goal['center']) @ goal['axis']
+    x = np.array([row.get('lateral', value) for row, value in zip(rows, x)])
     # Batch least squares so time used to fit does not shift the shot phase.
     frequencies = 2 * np.pi / np.linspace(2., 5., 601)
     phases = frequencies[:, None] * ts
@@ -40,15 +41,15 @@ def fit_motion(rows, goal, now):
     return frequencies[k], coefficients[k], float(errors[k])
 
 
-def opening(fit, lane):
+def opening(fit, lane, delay=(8.12, 8.72)):
     omega, coef, error = fit
     # Prior ROS measurements: foot contact near 7.97 s, keeper entry near 8.26 s.
-    dt = np.linspace(8.12, 8.72, 16)
+    dt = np.linspace(*delay, 25)
     path = np.sin(omega * dt) * coef[0] + np.cos(omega * dt) * coef[1] + coef[2]
     clearance = float(np.min(np.abs(path - lane)))
     return dict(period_estimate_s=float(2*np.pi/omega), rmse_m=error, lane_m=lane,
                 predicted_min_separation_m=clearance, predicted_start_m=float(path[0]),
-                predicted_end_m=float(path[-1]), delay_s=[8.12, 8.72])
+                predicted_end_m=float(path[-1]), delay_s=list(delay))
 
 
 def wait_for_opening(visual, node, max_seconds):
@@ -82,9 +83,82 @@ def placement(node, goal, *, strike=False):
     c, s = math.cos(yaw), math.sin(yaw)
     delta = ball['p'][:2] - root['p'][:2]
     relative = np.array([[c,s],[-s,c]]) @ delta
+    if strike and node.params.get('follow_registered_goal'):
+        goal = node._sensor_behaviour.registered_goal(t, goal)
     aim = np.asarray(goal) - ball['p'][:2]
     error = yaw - math.atan2(aim[1], aim[0]) - math.radians(4.2)
     return dict(t=t, front_m=float(relative[0]), left_m=float(relative[1]),
                 yaw_error_deg=math.degrees(math.atan2(math.sin(error), math.cos(error))),
                 stance=node._sensor_behaviour.status.get('tap_stance'),
                 ball_age_s=node._sensor_behaviour.status.get('ball_age'))
+
+
+def rolling_time(distance, speed, deceleration=.60):
+    """Seconds to cover distance with constant rolling deceleration."""
+    if distance <= 0:
+        return 0.
+    discriminant = speed * speed - 2 * deceleration * distance
+    if discriminant <= 0:
+        return None
+    return 2 * distance / (speed + math.sqrt(discriminant))
+
+
+def crossing(goal, keeper_rows, ball_xy, now):
+    """Infer the swing-to-crossing interval and shot lane from RGB-D geometry."""
+    center = np.asarray(goal['center'])
+    normal = np.asarray(goal['normal'])
+    axis = np.asarray(goal['axis'])
+    delta = np.asarray(ball_xy) - center
+    gap = float(delta @ normal)
+    lateral = float(delta @ axis)
+    recent = [row for row in keeper_rows if 0 <= now - row['t'] < 12.]
+    if len(recent) < 4:
+        return None
+    offsets = (np.asarray([r['center'][:2] for r in recent]) - center) @ normal
+    offsets = np.array([row.get('ahead', value) for row, value in zip(recent, offsets)])
+    plane = float(np.median(offsets))
+    if not 0. <= plane <= .95 or gap <= plane + .25:
+        return None
+
+    # The control aims half a metre beyond the RGB-D goal plane. Account for
+    # the direction of travel and the front/back depth of the collision area.
+    run = gap - plane
+    projection = (gap + .5) / math.hypot(gap + .5, lateral)
+    lane = lateral * (plane + .5) / (gap + .5)
+    entry = rolling_time((run - .23) / projection, 2.08)
+    exit = rolling_time((run + .23) / projection, 1.78)
+    if entry is None or exit is None:
+        return None
+    return lane, [7.94 + entry, 8.04 + exit], gap, plane
+
+
+def wait_for_calibrated_opening(visual, node, max_seconds):
+    start, _, _ = visual.root()
+    deadline = time.monotonic() + 235
+    visual.emit('observe_keeper_and_wait_for_opening')
+    last_logged = start - 2.
+    while time.monotonic() < deadline:
+        node.stop()
+        now, _, _ = visual.root()
+        if now - start > max_seconds:
+            break
+        status = visual.status
+        goal = status.get('goal')
+        ball = status.get('ball_position')
+        rows = status.get('keeper', [])
+        fit = fit_motion(rows, goal, now) if goal else None
+        if fit is not None and ball is not None:
+            geometry = crossing(goal, rows, ball[:2], now)
+            if geometry is not None:
+                lane, delay, gap, plane = geometry
+                result = opening(fit, lane, delay)
+                if now - last_logged >= 1.:
+                    visual.emit('shot_timing_candidate', sim_time=now, gap_m=gap,
+                                keeper_plane_m=plane, **result)
+                    last_logged = now
+                if result['predicted_min_separation_m'] >= .90:
+                    return dict(source='RGB-D trajectory and measured flight distance',
+                                observation_stamp=rows[-1]['t'], decision_time=now,
+                                gap_m=gap, keeper_plane_m=plane, **result)
+        visual.wait(.05)
+    raise TimeoutError('No observed keeper opening across the distance-adjusted crossing interval')

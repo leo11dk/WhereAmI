@@ -79,6 +79,7 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
     stages=[];node._transport_trace=stages;reason='touch_limit';succeeded=False;stagnant=0
     def emit(stage,**values):
         if progress:progress(dict(stage=stage,touches=len(rows),sim_time=float(estimates.clock),**values))
+    visual = getattr(node, '_sensor_behaviour', None)
     for index in range(max_touches):
         if stop_requested and stop_requested():reason='stop_requested';break
         if time.monotonic()>deadline or estimates.clock-start>max_seconds:reason='transport_timeout';break
@@ -87,9 +88,8 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
             # Re-observed goal geometry shares the current ball/odometry frame.
             # Refresh both arrays in place so score_goal's final shot also uses
             # the newer observation instead of accumulating a stale map target.
-            visual=node._sensor_behaviour
             observed=visual.status.get('goal')
-            if observed and float(estimates.clock)-observed['observed_at']<8.:
+            if observed and float(estimates.clock)-observed.get('registered_at', observed['observed_at'])<8.:
                 new_goal,new_target=visual.goal_geometry()
                 if np.linalg.norm(new_goal-goal)>.1:emit('refresh_observed_goal_geometry',goal_xy=new_goal.tolist())
                 goal[:]=new_goal;target[:]=new_target
@@ -108,7 +108,9 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
                 reason='balance_probe_ready'
                 emit(reason,estimated_gap_m=1.5+remaining)
                 break
-        elif getattr(node,'params',{}).get('shot_front_m') is not None:
+        elif visual is not None and (
+            node.params.get('use_shot_window') or node.params.get('shot_front_m') is not None
+        ):
             from .shot_window import window
             g = visual.status.get('goal') or {}
             lateral = float((p-target) @ np.array([direction[1],-direction[0]]))
@@ -144,14 +146,27 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
             break
         event=dict(index=index,ball_before=p.tolist(),stance_checks=[])
         stages.append(event)
+        track_strike = bool(visual and node.params.get('scan_tap_alignment') and remaining < 1.7)
         for attempt in range(4):
-            emit('align_for_tap',remaining_m=remaining,attempt=attempt)
-            a=node.align_for_kick(goal_xy=goal,front_m=front_m,left_m=left_m,heading_bias_deg=heading_bias_deg,
-                position_tolerance_m=position_tolerance_m,yaw_tolerance_deg=1.,max_seconds=35.,fine_pulses=fine_pulses)
+            emit('align_for_tap',remaining_m=remaining,attempt=attempt,scan_tracking=track_strike)
+            try:
+                a=node.align_for_kick(goal_xy=goal,front_m=front_m,left_m=left_m,heading_bias_deg=heading_bias_deg,
+                    position_tolerance_m=position_tolerance_m,yaw_tolerance_deg=1.,max_seconds=35.,
+                    fine_pulses=fine_pulses,strike=track_strike)
+            except RuntimeError as error:
+                if not track_strike or str(error) != 'strike_track_requires_observation':
+                    raise
+                reason = 'tap_alignment:strike_track_requires_observation'
+                if attempt == 3:
+                    break
+                visual.ensure_ball(after=float(estimates.clock) - 1.)
+                visual.prepare_approach(goal)
+                continue
             event['alignment']=asdict(a)
             if not a.succeeded:
                 reason='tap_alignment:'+a.reason
                 break
+            reason='touch_limit'
             emit('hold_before_tap')
             h=node.hold_still(seconds=1.);event['pause']=h
             if not h['succeeded']:
@@ -177,9 +192,11 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
                 break
         if reason!='touch_limit':break
         # Save actual strike placement after the final stance has settled.
-        t,r,b,y=node._prepare_alignment().snapshot();c,s=math.cos(y),math.sin(y)
+        alignment = node._prepare_alignment()
+        t,r,b,y=alignment.snapshot(strike=track_strike);c,s=math.cos(y),math.sin(y)
         event['actual_strike_front_left_m']=(np.array([[c,s],[-s,c]])@(b['p'][:2]-r['p'][:2])).tolist()
-        event['ball_at_call']=b['p'][:2].tolist();before=b['p'][:2].copy()
+        before = alignment.snapshot()[2]['p'][:2].copy() if track_strike else b['p'][:2].copy()
+        event['ball_at_call']=before.tolist()
         # Archive real pre-tap stance for transfer training; not policy inputs.
         with estimates.cv:j=estimates.joints.copy()
         names=list(node._kick_controller.policy.names);lookup={n:i for i,n in enumerate(j['names'])}

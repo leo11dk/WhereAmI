@@ -19,6 +19,10 @@ from std_msgs.msg import String
 from custom.mission_6.kick_policy import ImuAttitude
 from .tap_tracking import TapTracking
 from .strike_tracking import StrikeTracking
+from .strike_scan import make_anchor, estimate
+from .goal_tracking import GoalTrack
+from haic_navigation.geometry import scan_points
+from tf2_ros import TransformException
 from .geometry import spheres,goal_posts,keeper,fit_floor
 
 
@@ -42,6 +46,10 @@ class SoccerPerception(Node):
   self.tap_stance=None
   self.tracking=TapTracking(output)
   self.strike_tracking=StrikeTracking()
+  self.strike_scan_anchor=None;self.strike_scan_result=None;self.strike_scan_log=None
+  self.goal_track=None
+  self.create_timer(.45,self.update_goal_track,callback_group=self.group)
+  self.create_timer(.24,self.update_strike_scan,callback_group=self.group)
   self.odom_status={};self.recovery_seed=None;self.velocity=np.zeros(3);self.counts=dict(images=0,ball_observations=0,goal_observations=0,tf_failures=0)
   self.last_error='WAIT_SENSORS';self.last_save=-1.;self.frame_index=0
   self.root_pub=self.create_publisher(Odometry,'/mission6/root_state',10);self.ball_pub=self.create_publisher(Odometry,'/mission6/ball_state',10)
@@ -88,7 +96,7 @@ class SoccerPerception(Node):
       ball=local(self.ball) if self.ball is not None else None,
       goal=local(self.goal['center']) if self.goal is not None else None)
     self.ball=self.ball_last=self.ball_observed=self.goal=self.goal_candidate=None;self.goal_hits=0;self.last_goal=None
-    self.keeper_history.clear();self.strike_tracking.reset()
+    self.keeper_history.clear();self.goal_track=None;self.reset_strike_tracking()
     self.root=None;self.odom=None;self.history.clear();self.rgbs.clear();self.depths.clear();self.needs_reacquire=True
   self.odom_status=d
  def on_imu(self,m):
@@ -110,12 +118,66 @@ class SoccerPerception(Node):
     with self.lock:
      self.needs_reacquire=True
      self.last_motion=float(d['start_sim_sec'])+float(d.get('duration_sec',0.))
-     if hasattr(self, 'strike_tracking'):self.strike_tracking.reset()
+     if hasattr(self, 'strike_tracking'):
+      self.reset_strike_tracking()
      if d.get('motion')=='tap' and self.tracking.pause(self.buffer,float(d['start_sim_sec']),float(d['duration_sec'])):
       self.odom_status=self.tracking.status()
       self.history.clear();self.ball_last=None;self.ball_velocity[:]=0.
       self.last_error='TAP_TRACKING_PAUSED'
   except (ValueError,KeyError):pass
+ def reset_strike_tracking(self):
+  self.strike_tracking.reset()
+  self.strike_scan_anchor=None;self.strike_scan_result=None;self.strike_scan_log=None
+ def observed_scan(self,start,end):
+  for t,scan in self.tracking.candidates(start,end):
+   try:
+    pose=self.tracking.offset @ self.tracking.scan_pose(self.buffer,scan)
+    return t,scan_points(scan,680),pose
+   except (TransformException,ValueError):
+    continue
+  return None
+ def update_goal_track(self):
+  with self.lock:
+   goal=self.goal
+   if goal is None or self.tracking.anchor is not None or not self.odom_status.get('ready'):
+    return
+   current=self.goal_track
+   image_time=goal['observed_at']
+   if current is None or image_time != current.observed_goal['observed_at']:
+    sample=self.observed_scan(image_time-.12,image_time+.04)
+    if sample is not None:
+     scan_time,points,pose=sample
+     self.goal_track=GoalTrack.observe(points,pose,scan_time,goal)
+    return
+   now=self.get_clock().now().nanoseconds*1e-9
+   sample=self.observed_scan(now-.44,now)
+   if sample is None or sample[0] <= current.stamp:
+    return
+  scan_time,points,pose=sample
+  updated,registered=current.update(points,pose,scan_time)
+  if updated is not None:
+   with self.lock:
+    if self.goal_track is current and self.goal is goal:
+     self.goal_track=updated
+     self.goal=registered
+ def update_strike_scan(self):
+  with self.lock:
+   anchor=self.strike_scan_anchor
+   now=self.get_clock().now().nanoseconds*1e-9
+   if anchor is None or self.needs_reacquire or not .55<now-anchor.time<34.:
+    return
+   scan=self.observed_scan(now-.38,now)
+   if scan is None or (self.strike_scan_result and scan[0]<=self.strike_scan_result[0]):
+    return
+  t,points,pose=scan
+  point,details=estimate(anchor,points,pose)
+  with self.lock:
+   if self.strike_scan_anchor is not anchor or (
+       self.strike_scan_result is not None and t <= self.strike_scan_result[0]):
+    return
+   self.strike_scan_log=dict(t=t,observed_at=anchor.time,result=details)
+   if point is not None:
+    self.strike_scan_result=(t,point)
  def publish_root(self):
   with self.lock:
    if self.tracking.anchor is not None:
@@ -171,6 +233,9 @@ class SoccerPerception(Node):
     self.ball_pub.publish(b)
     if not self.needs_reacquire:
      strike=self.strike_tracking.estimate(t,position[:2])
+     result=self.strike_scan_result
+     if result is not None and 0<=t-result[0]<.50:
+      strike=np.r_[result[1],self.ball[2]]
      if strike is not None:
       b.pose.pose.position.x,b.pose.pose.position.y,b.pose.pose.position.z=map(float,strike)
       self.strike_pub.publish(b)
@@ -211,14 +276,29 @@ class SoccerPerception(Node):
        v=(point-self.ball_last[1])/(ts-self.ball_last[0]);self.ball_velocity=.35*v+.65*self.ball_velocity
       else:self.ball_velocity[:]=0.
       self.ball_last=(ts,point);self.ball=point;self.ball_observed=ts;self.needs_reacquire=ts<=self.last_motion
-      if not self.needs_reacquire:self.strike_tracking.observe(ts,point)
+      if not self.needs_reacquire:
+       self.strike_tracking.observe(ts,point)
+       if self.goal:
+        scout=self.observed_scan(ts-.12,ts+.04)
+        if scout is not None:
+         _,points,pose=scout
+         anchor=make_anchor(ts,points,pose,point,self.goal)
+         if anchor is not None:
+          self.strike_scan_anchor=anchor;self.strike_scan_result=None
       self.counts['ball_observations']+=1
     if goals and 4.75<goals[0]['width']<5.25:
      proposed=goals[0];self.goal_candidate=dict(proposed,observed_at=ts)
      if self.last_goal is None or np.linalg.norm(np.array(proposed['center'])-self.last_goal)<.3:self.goal_hits+=1
      else:self.goal_hits=1
      self.last_goal=np.array(proposed['center'])
-     if self.goal_hits>=3:self.goal=proposed;self.goal['observed_at']=ts
+     if self.goal_hits>=3:
+      self.goal=dict(proposed,observed_at=ts)
+      sample=self.observed_scan(ts-.12,ts+.04)
+      if sample is not None:
+       scan_time,points,pose=sample
+       track=GoalTrack.observe(points,pose,scan_time,self.goal)
+       if track is not None:
+        self.goal_track=track
      self.counts['goal_observations']+=1
     person=keeper(rgb,depth,k,camera_rotation,camera_position,self.goal) if self.goal else None
     if person:self.keeper_history.append(dict(t=ts,**person))
@@ -240,7 +320,7 @@ class SoccerPerception(Node):
    payload=dict(t=t,tap_stance=self.tap_stance,state=self.last_error,counts=self.counts,root_ready=self.root is not None and self.tracking.anchor is None,
     ball_position=self.ball.tolist() if self.ball is not None else None,ball_observed_at=self.ball_observed,
     ball_age=t-self.ball_observed if self.ball_observed is not None else None,needs_reacquire=self.needs_reacquire,
-    goal=self.goal,goal_candidate=self.goal_candidate,recovery_seed=self.recovery_seed,view_range_m=self.view_range,root_position=self.root[1].tolist() if self.root else None,root_yaw=self.root[2].as_euler('xyz')[2] if self.root else None,keeper=list(self.keeper_history)[-120:],odom=self.odom_status,
+    strike_scan=self.strike_scan_log,goal=self.goal,goal_candidate=self.goal_candidate,recovery_seed=self.recovery_seed,view_range_m=self.view_range,root_position=self.root[1].tolist() if self.root else None,root_yaw=self.root[2].as_euler('xyz')[2] if self.root else None,keeper=list(self.keeper_history)[-120:],odom=self.odom_status,
     input_topics=['scan','camera/color/image_raw','camera/depth/image_raw','camera/camera_info','imu','joint_states->TF','odom(LiDAR ICP)'])
   self.status_pub.publish(String(data=json.dumps(payload)))
   temp=self.output/'status.tmp';temp.write_text(json.dumps(payload,indent=2));os.replace(temp,self.output/'status.json')

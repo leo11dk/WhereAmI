@@ -127,4 +127,6 @@ def keeper(rgb,depth,k,camera_rotation,camera_position,goal):
     index=counts.argmax();chosen=(labels==index)&mask;points=world[chosen]
     if len(points)<45:return None
     if np.ptp(points[:,2])<.35:return None
-    return dict(center=np.median(points,axis=0).tolist(),lateral=float(np.median(across[chosen])),pixels=len(points))
+    return dict(center=np.median(points,axis=0).tolist(),
+                lateral=float(np.median(across[chosen])),
+                ahead=float(np.median(ahead[chosen])), pixels=len(points))

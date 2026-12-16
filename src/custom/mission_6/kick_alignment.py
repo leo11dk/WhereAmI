@@ -77,7 +77,11 @@ class KickAlignmentController:
             while time.monotonic()<deadline:
                 t,root,ball,yaw=snapshot()
                 if t-start>max_seconds:break
-                xy,heading=kick_pose(ball['p'][:2],goal_xy,front_m,left_m,heading_bias_deg)
+                visual = getattr(self.node, '_sensor_behaviour', None)
+                aim = goal_xy
+                if strike and visual and self.node.params.get('follow_registered_goal'):
+                    aim = visual.registered_goal(t, goal_xy)
+                xy,heading=kick_pose(ball['p'][:2],aim,front_m,left_m,heading_bias_deg)
                 c,s=math.cos(yaw),math.sin(yaw)
                 error=np.array([[c,s],[-s,c]])@(xy-root['p'][:2])
                 yaw_error=wrap(heading-yaw)

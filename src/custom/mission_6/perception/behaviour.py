@@ -172,8 +172,16 @@ class VisualBehaviour:
   if g is None:raise RuntimeError('A visually recognized goal is required')
   center=np.asarray(g['center']);normal=np.asarray(g['normal'])
   return center-normal*.5,center+normal*1.5
+ def registered_goal(self, now, fallback):
+  goal=self.status.get('goal')
+  if not goal or not 0 <= now-goal.get('registered_at',-1.) < 2.:
+   return fallback
+  return np.asarray(goal['center'])-.5*np.asarray(goal['normal'])
  def keeper_opening(self,node,max_seconds=25):
   """Fit observed lateral motion; no modulo-clock or hidden keeper phase."""
+  if node.params.get('calibrated_keeper_timing'):
+   from ..shot_window import wait_for_calibrated_opening
+   return wait_for_calibrated_opening(self,node,max_seconds)
   if getattr(node,'params',{}).get('shot_front_m') is not None:
    from ..shot_window import wait_for_opening
    return wait_for_opening(self,node,max_seconds)

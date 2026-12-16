@@ -114,7 +114,11 @@ class Mission6(Mission):
         stages = {} if stages is None else stages
         visual = getattr(self, '_sensor_behaviour', None)
         front = self.params.get('shot_front_m')
+        left = self.params.get('shot_left_m', -.15)
+        tolerance = self.params.get('shot_settled_tolerance_m', .022)
         options = {} if front is None else dict(front_m=front, position_tolerance_m=.015)
+        if 'shot_left_m' in self.params:
+            options['left_m'] = left
         def emit(stage, **details):
             if progress:
                 progress(dict(stage=stage, **details))
@@ -155,8 +159,8 @@ class Mission6(Mission):
                 refresh_observation = True
                 emit('retry_shot_observation', attempt=attempt)
                 continue
-            check['accepted']=(abs(check['front_m']-(.30 if front is None else front))<=.022 and
-                               abs(check['left_m']+.15)<=.022 and abs(check['yaw_error_deg'])<=3.)
+            check['accepted']=(abs(check['front_m']-(.30 if front is None else front))<=tolerance and
+                               abs(check['left_m']-left)<=tolerance and abs(check['yaw_error_deg'])<=3.)
             stages.setdefault('shot_checks',[]).append(check)
             if progress:progress(dict(stage='shot_check',attempt=attempt,**check,**stages.get('shot_wait',{})))
             if check['accepted']:break
@@ -172,6 +176,23 @@ class Mission6(Mission):
         return dict(succeeded=kick.succeeded,stages=stages)
 
     def run(self) -> MissionResult:
+        sync60 = Path(__file__).resolve().parent / 'models' / 'sync60'
+        tap = self.policies.setdefault('tap', sync60)
+        self.params.setdefault('calibrated_keeper_timing', True)
+        self.params.setdefault('follow_registered_goal', True)
+        if Path(tap).resolve() == sync60.resolve():
+            defaults = {
+                'balance_recovery': True,
+                'tap_stance_bounds': (0.18, 0.245),
+                'use_shot_window': True,
+                'scan_tap_alignment': True,
+                'shot_front_m': .292,
+                'shot_left_m': -.17,
+                'shot_settled_tolerance_m': .016,
+            }
+            for name, value in defaults.items():
+                self.params.setdefault(name, value)
+
         self.begin_mission(6)
         from custom.mission_6.perception.session import PerceptionSession
         from custom.mission_6.perception.behaviour import VisualBehaviour, LocalizationEpochChanged
