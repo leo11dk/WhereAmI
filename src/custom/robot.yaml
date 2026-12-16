@@ -32,4 +32,5 @@ walking:
 # main.py checks that every file exists; missions read them as self.policies["name"] (a Path).
 # Example:
 #   kick: models/my_kick.onnx
-policies: {}
+policies:
+  kick: mission_6/models/kick_stable_v2

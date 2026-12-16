@@ -1,0 +1,212 @@
+"""Mission 6 observe/align/tap/recover transport over real ROS interfaces.
+
+Pose sources publish Odometry on /mission6/{root,ball}_state. Practice may
+explicitly provide truth there; the motor policy itself uses IMU/encoders only.
+No simulator handles, reset calls or true state reads exist in this controller.
+"""
+from dataclasses import asdict
+import math
+from pathlib import Path
+import threading
+import time
+import numpy as np
+from scipy.spatial.transform import Rotation
+from .kick_client import stamp_seconds
+
+
+class BallEstimates:
+    def __init__(self,node):
+        from nav_msgs.msg import Odometry
+        from rosgraph_msgs.msg import Clock
+        from sensor_msgs.msg import JointState
+        from std_msgs.msg import Empty
+        from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+        from rclpy.qos import qos_profile_sensor_data
+        self.cv=threading.Condition();self.clock=None;self.respawns=0;self.root=self.ball=self.joints=self.strike=None
+        self.group=MutuallyExclusiveCallbackGroup()
+        self.subscriptions=[node.create_subscription(kind,topic,callback,qos_profile_sensor_data if kind!=Empty else 10,callback_group=self.group)
+            for kind,topic,callback in [(Clock,'/clock',self.on_clock),(Odometry,'/mission6/root_state',self.on_root),
+                (Odometry,'/mission6/ball_state',self.on_ball),(Odometry,'/mission6/strike_ball_state',self.on_strike),(JointState,'/joint_states',self.on_joints),(Empty,'/g1/respawned',self.on_reset)]]
+    @staticmethod
+    def odometry(message):
+        p=message.pose.pose.position;q=message.pose.pose.orientation;v=message.twist.twist.linear;w=message.twist.twist.angular
+        a=np.array([p.x,p.y,p.z,q.x,q.y,q.z,q.w,v.x,v.y,v.z,w.x,w.y,w.z])
+        if not np.isfinite(a).all() or abs(np.linalg.norm(a[3:7])-1)>.01:return None
+        return dict(t=stamp_seconds(message.header.stamp),wall=time.monotonic(),p=a[:3],q=a[3:7],v=a[7:10],w=a[10:13],frame=message.header.frame_id,child=message.child_frame_id)
+    def on_clock(self,m):
+        with self.cv:self.clock=stamp_seconds(m.clock);self.cv.notify_all()
+    def on_root(self,m):
+        r=self.odometry(m)
+        if r is not None:
+            rotation=Rotation.from_quat(r['q']);r['v']=rotation.apply(r['v']);r['w']=rotation.apply(r['w'])
+            with self.cv:self.root=r;self.cv.notify_all()
+    def on_ball(self,m):
+        r=self.odometry(m)
+        if r is not None and r['frame'] and r['frame']==r['child']:
+            with self.cv:self.ball=r;self.cv.notify_all()
+    def on_strike(self,m):
+        r=self.odometry(m)
+        if r is not None and r['frame'] and r['frame']==r['child']:
+            with self.cv:self.strike=r;self.cv.notify_all()
+    def on_joints(self,m):
+        with self.cv:self.joints=dict(t=stamp_seconds(m.header.stamp),wall=time.monotonic(),names=[n.rsplit('/',1)[-1] for n in m.name],q=list(m.position),qd=list(m.velocity));self.cv.notify_all()
+    def on_reset(self,_):
+        with self.cv:self.respawns+=1;self.root=self.ball=self.joints=self.strike=None;self.cv.notify_all()
+    def ready(self):
+        rows=[self.root,self.ball,self.joints]
+        return (self.clock is not None and all(r is not None for r in rows)
+            and all(time.monotonic()-r['wall']<.5 and -.03<=self.clock-r['t']<.10 for r in rows)
+            and self.root['frame']==self.ball['frame'])
+    def wait_ready(self,timeout=20.):
+        deadline=time.monotonic()+timeout
+        with self.cv:
+            while not self.ready():
+                if time.monotonic()>deadline:raise TimeoutError('No fresh Mission6 estimates: '+str(dict(clock=self.clock,ages={name:None if row is None else dict(wall_s=time.monotonic()-row['wall'],sim_s=None if self.clock is None else self.clock-row['t']) for name,row in [('root',self.root),('ball',self.ball),('joints',self.joints)]})))
+                self.cv.wait(.05)
+        return self
+
+
+def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
+              front_m=.155,left_m=-.10,heading_bias_deg=15.,position_tolerance_m=.006,
+              progress=None,stop_requested=None,fine_pulses=False):
+    """Repeat real walking alignment -> stationary -> tap -> release/reobserve.
+
+    A tap count is not success: measured ball arrival and recovery are required.
+    All repositions use /cmd_vel. Single reset is the practice caller's job.
+    """
+    estimates=node.prepare_ball_estimates().wait_ready();target=np.asarray(target_xy,float);goal=np.asarray(goal_xy,float)
+    start=float(estimates.clock);rows=[];deadline=time.monotonic()+max_seconds*12+60
+    stages=[];node._transport_trace=stages;reason='touch_limit';succeeded=False;stagnant=0
+    def emit(stage,**values):
+        if progress:progress(dict(stage=stage,touches=len(rows),sim_time=float(estimates.clock),**values))
+    for index in range(max_touches):
+        if stop_requested and stop_requested():reason='stop_requested';break
+        if time.monotonic()>deadline or estimates.clock-start>max_seconds:reason='transport_timeout';break
+        if getattr(node,'_sensor_behaviour',None):
+            node._sensor_behaviour.ensure_ball(after=-1)
+            # Re-observed goal geometry shares the current ball/odometry frame.
+            # Refresh both arrays in place so score_goal's final shot also uses
+            # the newer observation instead of accumulating a stale map target.
+            visual=node._sensor_behaviour
+            observed=visual.status.get('goal')
+            if observed and float(estimates.clock)-observed['observed_at']<8.:
+                new_goal,new_target=visual.goal_geometry()
+                if np.linalg.norm(new_goal-goal)>.1:emit('refresh_observed_goal_geometry',goal_xy=new_goal.tolist())
+                goal[:]=new_goal;target[:]=new_target
+            node._sensor_behaviour.prepare_approach(goal)
+        _,root,ball,yaw=node._prepare_alignment().snapshot()
+        p=ball['p'][:2].copy();direction=goal-target;direction/=np.linalg.norm(direction)
+        remaining=float((target-p)@direction)
+        cross=float(np.linalg.norm((p-target)-((p-target)@direction)*direction))
+        # The repeat study uses a visually measured 1.5 m staging plane.
+        # A second 60 cm touch when already in range risks hitting the keeper.
+        # Practice-only short sequence. It never counts as reaching the shot region.
+        probe_taps = getattr(node,'params',{}).get('balance_probe_taps')
+        if probe_taps:
+            if len(rows) >= probe_taps:
+                succeeded=True
+                reason='balance_probe_ready'
+                emit(reason,estimated_gap_m=1.5+remaining)
+                break
+        elif getattr(node,'params',{}).get('shot_front_m') is not None:
+            from .shot_window import window
+            g = visual.status.get('goal') or {}
+            lateral = float((p-target) @ np.array([direction[1],-direction[0]]))
+            gap = 1.5 + remaining
+            action = window(gap,lateral,g.get('width',0.))
+            emit('shot_window',estimated_gap_m=gap,lateral_m=lateral,decision=action)
+            if action == 'shoot':
+                node._shot_geometry = gap, lateral
+                succeeded=True
+                reason='pre_shot_region_reached'
+                emit(reason,estimated_gap_m=gap,cross_m=cross)
+                break
+            if action != 'advance':
+                reason=action
+                break
+        elif getattr(node,'params',{}).get('tap_shot_band',False):
+            if remaining < -.2:
+                reason='overshot_pre_shot_region'
+                break
+            if remaining <= .4 and cross < .45:
+                succeeded=True
+                reason='pre_shot_region_reached'
+                emit(reason,estimated_gap_m=1.5+remaining,cross_m=cross)
+                break
+        elif remaining<=.10 and cross<.45:
+            succeeded=True
+            reason='pre_shot_region_reached'
+            break
+        from .tap_stance import measure_stance, stance_ok, step_back
+        bounds=getattr(node,'params',{}).get('tap_stance_bounds')
+        if bounds and not getattr(node,'_sensor_behaviour',None):
+            reason='missing_stance_sensors'
+            break
+        event=dict(index=index,ball_before=p.tolist(),stance_checks=[])
+        stages.append(event)
+        for attempt in range(4):
+            emit('align_for_tap',remaining_m=remaining,attempt=attempt)
+            a=node.align_for_kick(goal_xy=goal,front_m=front_m,left_m=left_m,heading_bias_deg=heading_bias_deg,
+                position_tolerance_m=position_tolerance_m,yaw_tolerance_deg=1.,max_seconds=35.,fine_pulses=fine_pulses)
+            event['alignment']=asdict(a)
+            if not a.succeeded:
+                reason='tap_alignment:'+a.reason
+                break
+            emit('hold_before_tap')
+            h=node.hold_still(seconds=1.);event['pause']=h
+            if not h['succeeded']:
+                reason='tap_pause_failed'
+                break
+            if not bounds:
+                break
+            observation=measure_stance(visual,h['end_sim_sec'])
+            accepted=stance_ok(observation,bounds)
+            event['stance_checks'].append(dict(observation=observation,accepted=accepted))
+            emit('tap_stance_check',observation=observation,accepted=accepted,attempt=attempt)
+            if accepted:
+                break
+            if not observation:
+                reason='no_fresh_ankle_tf'
+                break
+            if attempt==3:
+                reason='tap_stance_retry_limit'
+                break
+            emit('step_back_for_stance',attempt=attempt)
+            if not step_back(visual,attempt):
+                reason='stance_step_blocked'
+                break
+        if reason!='touch_limit':break
+        # Save actual strike placement after the final stance has settled.
+        t,r,b,y=node._prepare_alignment().snapshot();c,s=math.cos(y),math.sin(y)
+        event['actual_strike_front_left_m']=(np.array([[c,s],[-s,c]])@(b['p'][:2]-r['p'][:2])).tolist()
+        event['ball_at_call']=b['p'][:2].tolist();before=b['p'][:2].copy()
+        # Archive real pre-tap stance for transfer training; not policy inputs.
+        with estimates.cv:j=estimates.joints.copy()
+        names=list(node._kick_controller.policy.names);lookup={n:i for i,n in enumerate(j['names'])}
+        canonical=Rotation.from_euler('z',-y)
+        event['start_state']=dict(joint_names=names,q=[j['q'][lookup[n]] for n in names],qd=[j['qd'][lookup[n]] for n in names],
+            root_z=float(r['p'][2]),root_rpy=Rotation.from_quat(r['q']).as_euler('xyz').tolist(),
+            linear_velocity=canonical.apply(r['v']).tolist(),angular_velocity=canonical.apply(r['w']).tolist(),
+            ball_front_left=event['actual_strike_front_left_m'])
+        emit('start_state_recorded')
+
+        respawns_before=estimates.respawns
+        emit('tap')
+        k=node.tap(wall_timeout=240.);event['tap']=asdict(k)
+        if not k.succeeded:reason='tap_execution:'+k.reason;break
+        emit('settle_after_release')
+        event['release_recovery']=node._tap_controller.wait_standing()
+        if estimates.respawns!=respawns_before:raise RuntimeError('robot_respawned_after_tap')
+        if not event['release_recovery']['succeeded']:reason='post_tap_standing_timeout';break
+        emit('recover_and_reobserve')
+        if getattr(node,'_sensor_behaviour',None):node._sensor_behaviour.ensure_ball(after=k.end_sim_sec)
+        h=node.hold_still(seconds=1.);event['recovery']=h
+        if not h['succeeded']:reason='tap_recovery_failed';break
+        _,r,b,y=node._prepare_alignment().snapshot();after=b['p'][:2].copy();advance=float((after-before)@direction)
+        event.update(ball_after=after.tolist(),advance_m=advance);rows.append(event)
+        emit('tap_complete',advance_m=advance,ball_position=after.tolist())
+        stagnant=stagnant+1 if advance<.03 else 0
+        if stagnant>=2:reason='two_touches_without_progress';break
+    node.stop()
+    return dict(succeeded=succeeded,reason=reason,start_sim_sec=start,end_sim_sec=float(estimates.clock),
+        touches=len(rows),stages=stages,final_ball_position=estimates.ball['p'].tolist(),target_xy=target.tolist())
