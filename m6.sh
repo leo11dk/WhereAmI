@@ -7,12 +7,20 @@ env_name=haic_mission6
 
 case "${1:-run}" in
     -h|--help)
-        printf '%s\n' 'bash m6.sh        Run three visible sync60 trials and commit their summaries locally.' \
+        printf '%s\n' 'bash m6.sh        Run three visible sync60 trials and commit summaries on jun/mission6.' \
             'bash m6.sh setup  Prepare or refresh the ROS Humble and Conda environment.'
         exit 0 ;;
     run|setup) ;;
     *) printf 'Usage: bash m6.sh [setup]\n' >&2; exit 2 ;;
 esac
+
+require_mission6_branch() {
+    if [[ $(git branch --show-current) != jun/mission6 ]]; then
+        printf 'Run this on the jun/mission6 branch.\n' >&2
+        exit 1
+    fi
+}
+require_mission6_branch
 
 if ! command -v conda >/dev/null 2>&1; then
     for candidate in "$HOME/miniforge3/bin/conda" "$HOME/miniconda3/bin/conda" "$HOME/anaconda3/bin/conda"; do
@@ -59,7 +67,6 @@ unset MUJOCO_GL
 batch=$(date +%Y%m%d-%H%M%S)
 raw_dir=$(mktemp -d "${TMPDIR:-/tmp}/whereami-m6-$batch.XXXXXXXX")
 result_dir="mission6-results/$batch"
-git switch -c "codex/m6-results-$batch"
 mkdir -p "$result_dir"
 printf 'Raw ROS logs: %s\n' "$raw_dir"
 
@@ -67,6 +74,7 @@ interrupted=0
 trap 'interrupted=1' INT
 for trial in 01 02 03; do
     if (( interrupted )); then break; fi
+    require_mission6_branch
     printf '\nMission 6 trial %s/03\n' "$trial"
     raw="$raw_dir/$trial"
     result="$result_dir/$trial"
@@ -89,6 +97,7 @@ done
 trap - INT
 
 if [[ -n $(find "$result_dir" -type f -print -quit) ]]; then
+    require_mission6_branch
     git add -- "$result_dir"
     git diff --cached --check -- "$result_dir"
     git commit --only -m "Record foreground Mission 6 trials $batch" -- "$result_dir"
