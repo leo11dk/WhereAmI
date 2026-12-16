@@ -4,6 +4,7 @@ import numpy as np
 
 from custom.mission_6.shot_window import crossing, keeper_anchor, latest_keeper_anchor, remembered_forecast
 from custom.mission_6.tap_transport import close_tap_target
+from custom.mission_6.perception.keeper_scan import keeper_cluster
 
 
 class CloseShotTests(unittest.TestCase):
@@ -48,6 +49,14 @@ class CloseShotTests(unittest.TestCase):
         self.assertIsNotNone(recovered)
         self.assertEqual(recovered[0], self.observations[-1]['t'])
         self.assertIsNone(latest_keeper_anchor(history, 51.))
+
+    def test_lidar_keeper_excludes_returns_behind_goal(self):
+        lateral = np.r_[np.linspace(-2., 2., 30), np.linspace(.5, .8, 11)]
+        ahead = np.r_[np.full(30, -.4), np.linspace(.3, .55, 11)]
+        center, depth, count = keeper_cluster(lateral, ahead, self.goal['width'])
+        self.assertAlmostEqual(center, .65)
+        self.assertAlmostEqual(depth, .425)
+        self.assertEqual(count, 11)
 
 
 if __name__ == '__main__':

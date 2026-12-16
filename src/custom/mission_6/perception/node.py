@@ -21,6 +21,7 @@ from .tap_tracking import TapTracking
 from .strike_tracking import StrikeTracking
 from .strike_scan import make_anchor, estimate
 from .goal_tracking import GoalTrack
+from .keeper_scan import keeper_from_scan
 from .ball_association import BallAssociation
 from haic_navigation.geometry import scan_points
 from tf2_ros import TransformException
@@ -45,6 +46,7 @@ class SoccerPerception(Node):
   self.ball=None;self.ball_last=None;self.ball_observed=None;self.ball_velocity=np.zeros(3)
   self.ball_association=BallAssociation()
   self.goal=None;self.keeper_history=deque(maxlen=120);self.needs_reacquire=True;self.last_motion=-1.
+  self.lidar_keeper_history=deque(maxlen=100);self.last_keeper_scan=-1.
   self.tap_stance=None
   self.tracking=TapTracking(output)
   self.strike_tracking=StrikeTracking()
@@ -52,6 +54,7 @@ class SoccerPerception(Node):
   self.goal_track=None
   self.create_timer(.45,self.update_goal_track,callback_group=self.group)
   self.create_timer(.24,self.update_strike_scan,callback_group=self.group)
+  self.create_timer(.20,self.update_lidar_keeper,callback_group=self.group)
   self.odom_status={};self.recovery_seed=None;self.velocity=np.zeros(3);self.counts=dict(images=0,ball_observations=0,goal_observations=0,tf_failures=0)
   self.last_error='WAIT_SENSORS';self.last_save=-1.;self.frame_index=0
   self.root_pub=self.create_publisher(Odometry,'/mission6/root_state',10);self.ball_pub=self.create_publisher(Odometry,'/mission6/ball_state',10)
@@ -98,7 +101,8 @@ class SoccerPerception(Node):
       ball=local(self.ball) if self.ball is not None else None,
       goal=local(self.goal['center']) if self.goal is not None else None)
     self.ball=self.ball_last=self.ball_observed=self.goal=self.goal_candidate=None;self.goal_hits=0;self.last_goal=None
-    self.keeper_history.clear();self.goal_track=None;self.ball_association.reset();self.reset_strike_tracking()
+    self.keeper_history.clear();self.lidar_keeper_history.clear();self.last_keeper_scan=-1.
+    self.goal_track=None;self.ball_association.reset();self.reset_strike_tracking()
     self.root=None;self.odom=None;self.history.clear();self.rgbs.clear();self.depths.clear();self.needs_reacquire=True
   self.odom_status=d
  def on_imu(self,m):
@@ -163,6 +167,21 @@ class SoccerPerception(Node):
     if self.goal_track is current and self.goal is goal:
      self.goal_track=updated
      self.goal=registered
+ def update_lidar_keeper(self):
+  with self.lock:
+   goal = self.goal
+   now = self.get_clock().now().nanoseconds * 1e-9
+   if (goal is None or self.tracking.anchor is not None or not self.odom_status.get('ready')
+       or not 0 <= now - goal.get('registered_at', goal['observed_at']) < 1.5):
+    return
+   scan = self.observed_scan(now-.38, now)
+   if scan is None or scan[0] <= self.last_keeper_scan:
+    return
+   stamp, points, pose = scan
+   self.last_keeper_scan = stamp
+   observation = keeper_from_scan(points, pose, goal)
+   if observation is not None:
+    self.lidar_keeper_history.append(dict(t=stamp, **observation))
  def update_strike_scan(self):
   with self.lock:
    anchor=self.strike_scan_anchor
@@ -322,7 +341,7 @@ class SoccerPerception(Node):
    payload=dict(t=t,tap_stance=self.tap_stance,state=self.last_error,counts=self.counts,root_ready=self.root is not None and self.tracking.anchor is None,
     ball_position=self.ball.tolist() if self.ball is not None else None,ball_observed_at=self.ball_observed,
     ball_age=t-self.ball_observed if self.ball_observed is not None else None,needs_reacquire=self.needs_reacquire,
-    strike_scan=self.strike_scan_log,goal=self.goal,goal_candidate=self.goal_candidate,recovery_seed=self.recovery_seed,view_range_m=self.view_range,root_position=self.root[1].tolist() if self.root else None,root_yaw=self.root[2].as_euler('xyz')[2] if self.root else None,keeper=list(self.keeper_history)[-120:],odom=self.odom_status,
+    strike_scan=self.strike_scan_log,goal=self.goal,goal_candidate=self.goal_candidate,recovery_seed=self.recovery_seed,view_range_m=self.view_range,root_position=self.root[1].tolist() if self.root else None,root_yaw=self.root[2].as_euler('xyz')[2] if self.root else None,keeper=list(self.keeper_history)[-120:],lidar_keeper=list(self.lidar_keeper_history),odom=self.odom_status,
     input_topics=['scan','camera/color/image_raw','camera/depth/image_raw','camera/camera_info','imu','joint_states->TF','odom(LiDAR ICP)'])
   self.status_pub.publish(String(data=json.dumps(payload)))
   temp=self.output/'status.tmp';temp.write_text(json.dumps(payload,indent=2));os.replace(temp,self.output/'status.json')

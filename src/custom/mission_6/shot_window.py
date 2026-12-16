@@ -226,7 +226,14 @@ def wait_for_calibrated_opening(visual, node, max_seconds):
             recent_anchor = keeper_anchor(rows, goal, now)
             if remembered_forecast(recent_anchor, now + 8.) is not None:
                 anchor = recent_anchor
-        forecast = (fit, now, 0., rows) if fit is not None else remembered_forecast(anchor, now)
+        lidar_rows = status.get('lidar_keeper', []) if node.params.get('lidar_keeper_timing') else []
+        lidar_fit = fit_motion(lidar_rows, goal, now) if lidar_rows and goal else None
+        if lidar_fit is None:
+            forecast = (fit, now, 0., rows) if fit is not None else remembered_forecast(anchor, now)
+            source = 'RGB-D trajectory and measured flight distance'
+        else:
+            forecast = lidar_fit, now, 0., lidar_rows
+            source = 'LiDAR trajectory and measured flight distance'
         if forecast is not None and ball is not None and goal is not None:
             fit, reference, disagreement, geometry_rows = forecast
             geometry = crossing(
@@ -239,11 +246,11 @@ def wait_for_calibrated_opening(visual, node, max_seconds):
                 result['forecast_disagreement_m'] = disagreement
                 if now - last_logged >= 1.:
                     visual.emit('shot_timing_candidate', sim_time=now, gap_m=gap,
-                                keeper_plane_m=plane, **result)
+                                keeper_plane_m=plane, source=source, **result)
                     last_logged = now
-                margin = .90 if now == reference else 1.02 + disagreement
+                margin = .95 if lidar_fit is not None else (.90 if now == reference else 1.02 + disagreement)
                 if result['predicted_min_separation_m'] >= margin:
-                    return dict(source='RGB-D trajectory and measured flight distance',
+                    return dict(source=source,
                                 observation_stamp=geometry_rows[-1]['t'], decision_time=now,
                                 gap_m=gap, keeper_plane_m=plane, **result)
         visual.wait(.05)

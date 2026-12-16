@@ -206,6 +206,7 @@ class Mission6(Mission):
                 'scan_tap_alignment': True,
                 'close_shots': True,
                 'keeper_memory': True,
+                'lidar_keeper_timing': True,
                 'shot_front_m': .282,
                 'shot_left_m': -.17,
                 'shot_settled_tolerance_m': .014,
