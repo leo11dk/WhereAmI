@@ -186,6 +186,19 @@ def remembered_forecast(anchor, now):
     return middle, reference, disagreement, rows
 
 
+def latest_keeper_anchor(history, now, current=None):
+    """Find a still-valid camera fit from before the keeper left the view."""
+    current_time = current[0] if current is not None else -math.inf
+    for stamp, goal, rows in reversed(history):
+        if not 0 <= now - stamp <= 33. or rows[-1]['t'] <= current_time:
+            continue
+        anchor = keeper_anchor(rows, goal, stamp)
+        if (remembered_forecast(anchor, stamp + 25.) is not None
+                and remembered_forecast(anchor, now) is not None):
+            return anchor
+    return current
+
+
 def wait_for_calibrated_opening(visual, node, max_seconds):
     start, _, _ = visual.root()
     deadline = time.monotonic() + 235
@@ -193,6 +206,12 @@ def wait_for_calibrated_opening(visual, node, max_seconds):
     last_logged = start - 2.
     remember = node.params.get('keeper_memory', False)
     anchor = getattr(visual, 'keeper_anchor', None) if remember else None
+    if remember:
+        previous = latest_keeper_anchor(visual.keeper_observations(), start, anchor)
+        if previous is not None and previous is not anchor:
+            visual.emit('restore_keeper_trajectory_from_approach',
+                        sim_time=start, observation_age_s=start-previous[0])
+            anchor = previous
     while time.monotonic() < deadline:
         node.stop()
         now, _, _ = visual.root()

@@ -1,4 +1,5 @@
 """Active observation and visual keeper timing from public ROS sensor estimates."""
+from collections import deque
 import json,math,time,threading
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -20,6 +21,7 @@ class VisualBehaviour:
  def __init__(self,node,progress=None):
   self.node=node;self.cv=threading.Condition();self.status={};self.scan=None;self.progress=progress;self.history=[]
   self.epoch=None;self.epoch_error=None;self.start_respawns=node.prepare_ball_estimates().respawns
+  self.keeper_history = deque(maxlen=66)
   self.group=ReentrantCallbackGroup()
   self.subs=[node.create_subscription(String,'/mission6/perception_status',self.on_status,10,callback_group=self.group),
     node.create_subscription(LaserScan,'/scan',self.on_scan,qos_profile_sensor_data,callback_group=self.group)]
@@ -32,7 +34,14 @@ class VisualBehaviour:
     reason=d.get('odom',{}).get('epoch_reason','ODOMETRY_EPOCH_CHANGED')
     self.epoch_error=LocalizationEpochChanged(reason,respawn='RESPAWN' in reason)
    elif epoch and self.epoch is None:self.epoch=epoch
+   rows, goal = d.get('keeper'), d.get('goal')
+   if rows and goal and not self.epoch_error and 0 <= d['t'] - rows[-1]['t'] < 1.8:
+    if not self.keeper_history or rows[-1]['t'] - self.keeper_history[-1][2][-1]['t'] >= .5:
+     self.keeper_history.append((d['t'], goal, rows))
    self.status=d;self.cv.notify_all()
+ def keeper_observations(self):
+  with self.cv:
+   return tuple(self.keeper_history)
  def on_scan(self,m):self.scan=m
  def check_epoch(self):
   if self.node.prepare_ball_estimates().respawns!=self.start_respawns:

@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from custom.mission_6.shot_window import crossing, keeper_anchor, remembered_forecast
+from custom.mission_6.shot_window import crossing, keeper_anchor, latest_keeper_anchor, remembered_forecast
 from custom.mission_6.tap_transport import close_tap_target
 
 
@@ -40,6 +40,14 @@ class CloseShotTests(unittest.TestCase):
         self.assertIsNotNone(estimate)
         self.assertLess(estimate[2], .02)
         self.assertIsNone(remembered_forecast(anchor, 55.))
+
+    def test_approach_observations_recover_fit_after_occlusion(self):
+        history = [(16., self.goal, self.observations),
+                   (17., self.goal, self.observations[-4:])]
+        recovered = latest_keeper_anchor(history, 31.)
+        self.assertIsNotNone(recovered)
+        self.assertEqual(recovered[0], self.observations[-1]['t'])
+        self.assertIsNone(latest_keeper_anchor(history, 51.))
 
 
 if __name__ == '__main__':
