@@ -78,7 +78,7 @@ def close_tap_target(ball, normal, axis, gap, lateral):
 
 def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
               front_m=.155,left_m=-.10,heading_bias_deg=15.,position_tolerance_m=.006,
-              progress=None,stop_requested=None,fine_pulses=False):
+              progress=None,stop_requested=None,fine_pulses=False,shot_retry=False):
     """Repeat real walking alignment -> stationary -> tap -> release/reobserve.
 
     A tap count is not success: measured ball arrival and recovery are required.
@@ -91,7 +91,7 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
         if progress:progress(dict(stage=stage,touches=len(rows),sim_time=float(estimates.clock),**values))
     visual = getattr(node, '_sensor_behaviour', None)
     close_shots = visual is not None and node.params.get('close_shots', False)
-    for index in range(max_touches):
+    for index in range(max_touches + int(shot_retry)):
         if stop_requested and stop_requested():reason='stop_requested';break
         if time.monotonic()>deadline or estimates.clock-start>max_seconds:reason='transport_timeout';break
         if getattr(node,'_sensor_behaviour',None):
@@ -100,7 +100,11 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
             # Refresh both arrays in place so score_goal's final shot also uses
             # the newer observation instead of accumulating a stale map target.
             observed=visual.status.get('goal')
-            if observed and float(estimates.clock)-observed.get('registered_at', observed['observed_at'])<8.:
+            fresh_goal = observed and -.05 <= float(estimates.clock)-observed.get('registered_at', observed['observed_at']) < 8.
+            if shot_retry and not fresh_goal:
+                reason = 'shot_retry_goal_not_observed'
+                break
+            if fresh_goal:
                 new_goal,new_target=visual.goal_geometry()
                 if np.linalg.norm(new_goal-goal)>.1:emit('refresh_observed_goal_geometry',goal_xy=new_goal.tolist())
                 goal[:]=new_goal;target[:]=new_target
@@ -129,7 +133,18 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
             lateral = float((p-target) @ np.array([direction[1],-direction[0]]))
             gap = 1.5 + remaining
             limits = dict(min_gap=1.02, max_gap=1.52) if close_shots else {}
-            action = window(gap, lateral, g.get('width', 0.), **limits)
+            width = g.get('width', 0.)
+            action = window(gap, lateral, width, **limits)
+            if shot_retry and index == 0:
+                # At this distance the oblique sync60 tap can leave room for a shot.
+                if window(gap, lateral, width, min_gap=1.44, max_gap=1.92) == 'shoot':
+                    action = 'advance'
+                elif action != 'shoot':
+                    reason = 'no_room_for_retry_tap'
+                    emit(reason, estimated_gap_m=gap, lateral_m=lateral)
+                    break
+                else:
+                    emit('retry_shot_from_current_ball_position', estimated_gap_m=gap)
             emit('shot_window',estimated_gap_m=gap,lateral_m=lateral,decision=action)
             if action == 'shoot':
                 node._shot_geometry = gap, lateral
@@ -157,8 +172,33 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
             succeeded=True
             reason='pre_shot_region_reached'
             break
+        if index == max_touches:
+            break
         if close_shots:
             visual.prepare_approach(tap_goal)
+        if shot_retry:
+            observed_after, _, _ = visual.root()
+            emit('reobserve_retry_tap_after_approach', after=observed_after)
+            visual.ensure_ball(after=observed_after, retreat_m=.75, face_retreat_ball=True, timeout_sim=35.)
+            observed = visual.status.get('goal')
+            now, _, ball, _ = node._prepare_alignment().snapshot()
+            if not observed or not -.05 <= now-observed.get('registered_at', observed['observed_at']) < 8.:
+                reason = 'shot_retry_goal_not_observed'
+                break
+            goal[:], target[:] = visual.goal_geometry()
+            p = ball['p'][:2].copy()
+            relative = p - np.asarray(observed['center'])
+            gap = float(relative @ np.asarray(observed['normal']))
+            lateral = float(relative @ np.asarray(observed['axis']))
+            if window(gap, lateral, observed['width'], min_gap=1.44, max_gap=1.92) != 'shoot':
+                succeeded = window(gap, lateral, observed['width'], min_gap=1.02, max_gap=1.52) == 'shoot'
+                reason = 'pre_shot_region_reached' if succeeded else 'no_room_for_retry_tap'
+                if succeeded:
+                    node._shot_geometry = gap, lateral
+                emit('rechecked_retry_tap_geometry', estimated_gap_m=gap, decision=reason)
+                break
+            remaining = gap - 1.5
+            tap_goal = close_tap_target(p, observed['normal'], observed['axis'], gap, lateral)
         from .tap_stance import measure_stance, stance_ok, step_back
         bounds=getattr(node,'params',{}).get('tap_stance_bounds')
         if bounds and not getattr(node,'_sensor_behaviour',None):
@@ -214,6 +254,12 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
         # Save actual strike placement after the final stance has settled.
         alignment = node._prepare_alignment()
         t,r,b,y=alignment.snapshot(strike=track_strike);c,s=math.cos(y),math.sin(y)
+        if shot_retry:
+            seen = visual.status.get('ball_observed_at')
+            if seen is None or not -.05 <= t-seen <= 25.:
+                reason = 'shot_retry_ball_track_stale'
+                emit(reason, observed_at=seen)
+                break
         event['actual_strike_front_left_m']=(np.array([[c,s],[-s,c]])@(b['p'][:2]-r['p'][:2])).tolist()
         before = alignment.snapshot()[2]['p'][:2].copy() if track_strike else b['p'][:2].copy()
         event['ball_at_call']=before.tolist()

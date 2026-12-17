@@ -199,6 +199,10 @@ def latest_keeper_anchor(history, now, current=None):
     return current
 
 
+class KeeperOpeningTimeout(TimeoutError):
+    """The observed keeper sweep did not leave a clear shot window."""
+
+
 def wait_for_calibrated_opening(visual, node, max_seconds):
     start, _, _ = visual.root()
     deadline = time.monotonic() + 235
@@ -254,4 +258,4 @@ def wait_for_calibrated_opening(visual, node, max_seconds):
                                 observation_stamp=geometry_rows[-1]['t'], decision_time=now,
                                 gap_m=gap, keeper_plane_m=plane, **result)
         visual.wait(.05)
-    raise TimeoutError('No observed keeper opening across the distance-adjusted crossing interval')
+    raise KeeperOpeningTimeout('No observed keeper opening across the distance-adjusted crossing interval')

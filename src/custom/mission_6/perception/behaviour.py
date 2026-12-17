@@ -17,6 +17,14 @@ class LocalizationEpochChanged(RuntimeError):
   super().__init__(reason);self.respawn=respawn
 
 
+class ObservationTimeout(TimeoutError):
+ """The current view did not yield fresh sensor geometry."""
+
+
+class ApproachBlocked(RuntimeError):
+ """The lidar clearance prevents continuing on the intended path."""
+
+
 class VisualBehaviour:
  def __init__(self,node,progress=None):
   self.node=node;self.cv=threading.Condition();self.status={};self.scan=None;self.progress=progress;self.history=[]
@@ -58,7 +66,7 @@ class VisualBehaviour:
   with e.cv:
    while e.root is None or e.clock is None or time.monotonic()-e.root['wall']>.8:
     self.node.stop();self.check_epoch()
-    if time.monotonic()>deadline:raise RuntimeError('Waiting for sensor-only root pose')
+    if time.monotonic()>deadline:raise ObservationTimeout('Waiting for sensor-only root pose')
     e.cv.wait(.05)
    r=e.root.copy();t=float(e.clock)
   rotation=Rotation.from_quat(r['q']);yaw=rotation.as_euler('xyz')[2]
@@ -71,10 +79,10 @@ class VisualBehaviour:
     if self.scan is not None and self.status.get('root_ready'):return result
     self.node.stop();self.wait(.05)
    except LocalizationEpochChanged:raise
-   except RuntimeError:
+   except ObservationTimeout:
     self.node.stop()
     with self.cv:self.cv.wait(.1)
-  raise TimeoutError('No LiDAR/IMU/encoder root pose')
+  raise ObservationTimeout('No LiDAR/IMU/encoder root pose')
  def clearance(self,angle):
   if self.scan is None:return 0.
   s=self.scan;angles=s.angle_min+np.arange(len(s.ranges))*s.angle_increment
@@ -89,28 +97,79 @@ class VisualBehaviour:
   while time.monotonic()<end:
    now,r,heading=self.root();travel=(r['p'][:2]-origin)@forward
    if travel>=distance:break
-   if self.clearance(0)<.55:raise RuntimeError('Obstacle at field entry')
+   if self.clearance(0)<.55:
+    if not self.node.params.get('stage_recovery'):
+     raise ApproachBlocked('Obstacle at field entry')
+    self.emit('survey_from_clear_entry_position', distance_m=float(travel))
+    break
    self.node.cmd_vel(.15,0.,np.clip(1.5*wrap(yaw-heading),-.25,.25));self.wait()
   self.node.stop();return travel
  def survey(self,timeout_sim=55):
+  try:
+   return self._survey(timeout_sim, turn_direction=1.)
+  except ObservationTimeout:
+   self.node.stop()
+   if not self.node.params.get('stage_recovery'):
+    raise
+  self.emit('retry_survey_from_wider_view')
+  self._widen_view()
+  return self._survey(timeout_sim, turn_direction=-1.)
+
+ def _widen_view(self):
+  start, root, yaw = self.wait_root()
+  pose = self.status.get('ball_position')
+  if pose is not None:
+   delta = np.asarray(pose[:2]) - root['p'][:2]
+   if np.linalg.norm(delta) > .5:
+    yaw = math.atan2(delta[1], delta[0])
+  axis = np.array([math.cos(yaw), math.sin(yaw)])
+  deadline = time.monotonic() + 90.
+  try:
+   while time.monotonic() < deadline:
+    now, current, heading = self.root()
+    if now-start >= 20. or -(current['p'][:2]-root['p'][:2]) @ axis >= 1.65:
+     break
+    error = wrap(yaw-heading)
+    if abs(error) > .16:
+     self.node.cmd_vel(0., 0., np.clip(1.5*error, -.30, .30))
+    elif self.clearance(math.pi) > .65:
+     self.node.cmd_vel(-.16, 0., np.clip(1.5*error, -.25, .25))
+    else:
+     break
+    self.wait()
+  finally:
+   self.node.stop()
+
+ def _survey(self,timeout_sim,*,turn_direction):
   start,r,yaw=self.wait_root();self.emit('visual_search_ball_and_goal');end=time.monotonic()+300
+  first_heading = yaw
+  viewpoints = (0., -.28, .28, -.55, .55)
   while time.monotonic()<end:
    t,r,yaw=self.root();s=self.status
    if s.get('goal') is not None and s.get('ball_observed_at') is not None:break
-   if t-start>timeout_sim:raise TimeoutError('Visual search could not recognize ball and goal')
+   if t-start>timeout_sim:raise ObservationTimeout('Visual search could not recognize ball and goal')
    candidate=s.get('goal_candidate')
+   viewpoint = int((t-start)/4.)
+   if turn_direction < 0. and s.get('goal') is None and candidate is None and viewpoint < len(viewpoints):
+    error = wrap(first_heading + viewpoints[viewpoint] - yaw)
+    if abs(error) <= .07:
+     self.node.stop()
+    else:
+     turn = math.copysign(np.clip(1.5*abs(error), .12, .25), error)
+     self.node.cmd_vel(0., 0., turn)
+    self.wait();continue
    if s.get('goal') is not None and s.get('ball_observed_at') is None:
-    self.node.cmd_vel(.14 if t-start>25 and self.clearance(0)>.70 else 0.,0.,.18)
+    self.node.cmd_vel(.14 if t-start>25 and self.clearance(0)>.70 else 0.,0.,turn_direction*.18)
    elif candidate is not None and t-candidate['observed_at']<3.:
     err=wrap(math.atan2(candidate['center'][1]-r['p'][1],candidate['center'][0]-r['p'][0])-yaw)
     self.node.cmd_vel(0.,0.,np.clip(err,-.12,.12)) if abs(err)>.05 else self.node.stop()
-   else:self.node.cmd_vel(.14 if t-start>30 and s.get('ball_observed_at') is None and self.clearance(0)>.7 else 0.,0.,.20)
+   else:self.node.cmd_vel(.14 if t-start>30 and s.get('ball_observed_at') is None and self.clearance(0)>.7 else 0.,0.,turn_direction*.20)
    self.wait()
-  else:raise TimeoutError('Visual search wall timeout')
+  else:raise ObservationTimeout('Visual search wall timeout')
   self.node.stop();self.emit('ball_and_goal_recognized',goal=self.status['goal'],ball=self.status['ball_position'])
   self.ensure_ball(after=-1)
   return self.status['goal']
- def ensure_ball(self,after=-1,maximum_age=1.0,timeout_sim=80):
+ def ensure_ball(self,after=-1,maximum_age=1.0,timeout_sim=80,*,retreat_m=None,face_retreat_ball=False):
   """Back out of the near blind zone, then acquire a real post-action image."""
   start,root,yaw=self.wait_root();end=time.monotonic()+600;side=None
   seed=self.status.get('recovery_seed') or {}
@@ -123,18 +182,54 @@ class VisualBehaviour:
    direction=np.asarray(goal['center'])-root['p'][:2]
    escape_heading=math.atan2(direction[1],direction[0])
   else:escape_heading=yaw
+  recovery = self.node.params.get('stage_recovery', False)
+  if retreat_m is None:
+   blind = last is not None and np.linalg.norm(np.asarray(last)[:2]-root['p'][:2]) < 1.
+   retreat_m = .85 if recovery and blind else 0.
+  retreat_heading = yaw
+  if face_retreat_ball and last is not None:
+   delta = np.asarray(last)[:2]-root['p'][:2]
+   if np.linalg.norm(delta) > .4:
+    retreat_heading = math.atan2(delta[1], delta[0])
+  search_heading = None
+  search_start = None
+  retreat_direction = np.array([math.cos(retreat_heading), math.sin(retreat_heading)])
   self.emit('reacquire_ball_from_camera',after=after)
   while time.monotonic()<end:
    t,r,yaw=self.root();s=self.status;seen=s.get('ball_observed_at')
    if seen is not None and seen>after and t-seen<maximum_age:
     self.node.stop();return s['ball_position']
    if t-start>timeout_sim:
-    self.node.stop();raise TimeoutError('No camera reacquisition within movement budget')
+    self.node.stop();raise ObservationTimeout('No camera reacquisition within movement budget')
+   if retreat_m:
+    # Move out of the near blind zone without turning toward a stale estimate.
+    travel = -(r['p'][:2] - root['p'][:2]) @ retreat_direction
+    if travel < retreat_m:
+     error = wrap(retreat_heading-yaw)
+     if abs(error) > .18:
+      self.node.cmd_vel(0., 0., np.clip(1.5*error, -.30, .30));self.wait();continue
+     if self.clearance(math.pi) > .55:
+      correction = np.clip(1.5*error, -.25, .25)
+      self.node.cmd_vel(-.15, 0., correction);self.wait();continue
+    retreat_m = 0.
    ball=s.get('ball_position') or (s.get('recovery_seed') or {}).get('ball')
    if ball is None:
     self.node.cmd_vel(0.,0.,.18);self.wait();continue
    delta=np.asarray(ball)[:2]-r['p'][:2];distance=float(np.linalg.norm(delta))
    heading=escape_heading if distance<.8 else math.atan2(delta[1],delta[0])
+   if recovery and t-start>=min(20., .60*timeout_sim):
+    # Sweep both sides of the last estimated bearing instead of looking
+    # indefinitely at the same odometry position.
+    if search_start is None:
+     search_start, search_heading = t, heading
+     self.emit('sweep_camera_around_last_ball_bearing', sim_time=t)
+    elapsed = t-search_start
+    bearing = search_heading + (.52 if int(elapsed/4.) % 2 == 0 else -.52)
+    if int(elapsed/8.) % 2:
+     bearing = search_heading + (.95 if int(elapsed/4.) % 2 == 0 else -.95)
+    if elapsed % 8. < 6.:
+     self.node.cmd_vel(0., 0., np.clip(1.5*wrap(bearing-yaw), -.30, .30))
+     self.wait();continue
    err=wrap(heading-yaw)
    needed=float(np.clip(s.get('view_range_m',3.2)+.3+.03*(t-start),2.2,4.2))
    if abs(err)>.25:self.node.cmd_vel(0.,0.,np.clip(1.5*err,-.30,.30))
@@ -144,21 +239,21 @@ class VisualBehaviour:
      if side is None:side=1. if self.clearance(math.pi/2)>self.clearance(-math.pi/2) else -1.
      if self.clearance(side*math.pi/2)<.55:
       if self.clearance(-side*math.pi/2)>.55:side=-side
-      else:self.node.stop();raise RuntimeError('No safe camera reacquisition position')
+      else:self.node.stop();raise ApproachBlocked('No safe camera reacquisition position')
      self.node.cmd_vel(0.,side*.15,np.clip(1.5*err,-.25,.25))
    else:self.node.cmd_vel(0.,0.,np.clip(1.5*err,-.25,.25))
    self.wait()
-  self.node.stop();raise TimeoutError('Camera reacquisition wall timeout')
+  self.node.stop();raise ObservationTimeout('Camera reacquisition wall timeout')
  def move_to(self,point,tolerance=.10,max_sim=45.):
   start,_,_=self.root();end=time.monotonic()+300
   while time.monotonic()<end:
    t,r,yaw=self.root();delta=np.asarray(point)-r['p'][:2];distance=np.linalg.norm(delta)
    if distance<tolerance:break
-   if t-start>max_sim:raise TimeoutError('Sensor waypoint approach timeout')
+   if t-start>max_sim:self.node.stop();raise ObservationTimeout('Sensor waypoint approach timeout')
    error=wrap(math.atan2(delta[1],delta[0])-yaw)
    if abs(error)>.25:self.node.cmd_vel(0.,0.,np.clip(error,-.30,.30))
    else:
-    if self.clearance(0)<.5:raise RuntimeError('Obstacle on visual approach waypoint')
+    if self.clearance(0)<.5:self.node.stop();raise ApproachBlocked('Obstacle on visual approach waypoint')
     self.node.cmd_vel(.16,0.,np.clip(error,-.25,.25))
    self.wait()
   self.node.stop()
@@ -213,12 +308,29 @@ class VisualBehaviour:
      node.stop();return dict(source='RGB-D observed trajectory fit',period_estimate_s=period,rmse_m=error,predicted_lateral_m=pred,observation_stamp=rows[-1]['t'])
    node.stop();self.wait(.05)
   raise TimeoutError('Visual keeper wait wall timeout')
+ def wait_initial_pose(self):
+  try:
+   return self.wait_root()
+  except ObservationTimeout:
+   if not self.node.params.get('stage_recovery'):
+    raise
+   self.emit('retry_initial_pose_observation')
+   return self.wait_root(timeout=35)
+
  def execute(self,max_touches=90,enter_field=True):
-  self.wait_root()
-  if enter_field:self.entry()
+  self.wait_initial_pose()
+  if enter_field:
+   try:
+    self.entry()
+   except ObservationTimeout:
+    if not self.node.params.get('stage_recovery'):
+     raise
+    self.node.stop()
+    self.emit('survey_after_interrupted_entry')
   else:
    self.emit('recover_visual_geometry_after_odometry_reset')
-   self.ensure_ball(after=self.status.get('odom',{}).get('epoch_start_sim_sec',-1))
+   if not self.node.params.get('stage_recovery'):
+    self.ensure_ball(after=self.status.get('odom',{}).get('epoch_start_sim_sec',-1))
   self.survey();goal,staging=self.goal_geometry()
   self.node._sensor_behaviour=self
   return self.node.score_goal(goal_xy=goal,pre_shot_xy=staging,front_m=.24,left_m=-.1,
