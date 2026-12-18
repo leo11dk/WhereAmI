@@ -95,6 +95,26 @@ class TransitionTests(unittest.TestCase):
         self.assertAlmostEqual(n._clearance(p, True), .50)
         self.assertAlmostEqual(n._collision_sample('scan', True)[1], .075)
 
+    def test_translate_before_rotation_must_gain_room_on_all_sides(self):
+        n = self.node
+        n.cone_mission = True
+        n.plan_clearance = .38
+        n.free = np.ones_like(n.occupancy, dtype=bool)
+        p = n.pose()
+        delta = np.array([-1., 0.])
+        self.assertTrue(n._leaving_wall(p, delta))
+        self.assertFalse(n._leaving_wall(p, -delta))
+        self.assertFalse(n._leaving_wall(p, np.array([0., 1.])))
+        self.assertFalse(n._leaving_wall(p, delta * .2))
+        n.cone_mission = False
+        self.assertFalse(n._leaving_wall(p, delta))
+        n.cone_mission = True
+        n.free[32,24] = False
+        self.assertFalse(n._leaving_wall(p, delta))
+        n.free[32,24] = True
+        n.observations['cloud'] = (np.array([[15.05,22.2]]),)
+        self.assertFalse(n._leaving_wall(p, delta))
+
     def test_missing_rays_do_not_relax_margin(self):
         n=self.node
         n.occupancy[32,30]=100

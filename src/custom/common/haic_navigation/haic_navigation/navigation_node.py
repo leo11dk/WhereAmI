@@ -1069,6 +1069,10 @@ class Navigator(Node):
             self.p('max_wz'),
             min_vx=min(0.11, self.p('max_vx')),
         )
+        if (crossing is None and abs(error) > 1.05
+                and self._leaving_wall(pose, delta)):
+            self._cross_tight(pose, error, now, turn_away=False)
+            return
         if crossing is not None:
             # The learned gait's first turn and first lateral step drift in
             # opposite directions. Pick the one that goes toward the opening.
@@ -1086,7 +1090,31 @@ class Navigator(Node):
             desired = (0.0, desired[1])
         self._send_motion(desired, pose, now)
 
-    def _cross_tight(self, pose, error, now):
+    def _leaving_wall(self, pose, delta):
+        """Translate before turning only along an observed route away from a wall."""
+        if not self.cone_mission or self.path_recovery.active:
+            return False
+        normal = self.p('robot_radius_m') + self.p('safety_margin_m')
+        distance = float(np.linalg.norm(delta))
+        if self.plan_clearance >= normal or distance < .25:
+            return False
+        direction = delta / distance
+        if not segment_free(self.free, self.geom, pose[:2], pose[:2] + direction * .24):
+            return False
+        observed = False
+        for key in ('scan', 'cloud'):
+            points, _ = self._collision_sample(key, True)
+            if not len(points):
+                continue
+            disp = points - pose[:2]
+            near = disp[np.einsum('ij,ij->i', disp, disp) <= normal ** 2]
+            if len(near):
+                if np.any(near @ direction >= -.10):
+                    return False
+                observed = True
+        return observed
+
+    def _cross_tight(self, pose, error, now, turn_away=True):
         """Translate toward the checked opening without turning into the jamb."""
         dt = max(0.0, min(now - self.last_tick, 0.2))
         self.last_tick = now
@@ -1106,7 +1134,7 @@ class Navigator(Node):
         # heading drift would turn the centerward command into a pure slide.
         limit = self.p('max_angular_accel') * dt
         turn = 0.
-        if speed >= 0.08 and abs(error) > math.pi / 4:
+        if turn_away and speed >= 0.08 and abs(error) > math.pi / 4:
             turn = math.copysign(min(0.18, self.p('max_wz')), error)
         wz = float(np.clip(turn, self.last_command[1] - limit, self.last_command[1] + limit))
         self._checked_motion((speed, wz), (pose[0], pose[1], angle), now,
