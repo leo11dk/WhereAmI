@@ -49,6 +49,9 @@ from .planning import (
 
 
 class Navigator(Node):
+    # Immutable until a new goal is accepted. Never shared between requests.
+    cone_stages = ()
+
     def __init__(self):
         super().__init__('haic_navigation')
         for k, v in NAVIGATION_DEFAULTS.items():
@@ -540,13 +543,17 @@ class Navigator(Node):
             ):
                 raise ValueError('GOAL_YAW_MUST_BE_FINITE_RADIANS')
             current = self.pose()
+            stages = ()
+            if self.p('online_mapping'):
+                from haic_navigation.cone_door import exit_stages
+                stages = exit_stages(current, target)
             planner = plan_observed_path if self.p('online_mapping') else plan_path
             try:
                 path, free = planner(
                     self.occupancy,
                     self.geom,
                     current[:2],
-                    target,
+                    stages[0] if stages else target,
                     self.p('robot_radius_m') + self.p('safety_margin_m'),
                 )
             except ValueError:
@@ -564,6 +571,7 @@ class Navigator(Node):
         self.map_dirty = False
         self.client_hold_since = self.pose_lost_wall = None
         self.goal_id, self.goal = ident, target
+        self.cone_stages = stages
         self.goal_yaw = None if yaw is None else wrap_angle(yaw)
         self.health_lost_wall = None
         self.goal_epoch = self.odometry_status.get('epoch')
@@ -681,10 +689,19 @@ class Navigator(Node):
             return
         self.pose_lost_wall = None
         self.last_pose = pose
+        if self.cone_stages:
+            from haic_navigation.cone_door import reached_stage
+            if reached_stage(pose, self.cone_stages[0]):
+                self.cone_stages = self.cone_stages[1:]
+                self.path_recovery = PathRecovery()
+                self.last_progress = now
+                self.waypoint_best = None
+                self._request_replan('CONE_EXIT_STAGE', now)
+                return
         if not self._refresh_path(pose, now):
             return
         distance = float(np.linalg.norm(self.goal - pose[:2]))
-        if self._settle_at_goal(distance, now):
+        if not self.cone_stages and self._settle_at_goal(distance, now):
             return
         waypoint = self._advance_waypoint(pose, distance, now)
         if waypoint is not None:
@@ -734,6 +751,9 @@ class Navigator(Node):
             [self.observations[key][0] for key in ('scan', 'cloud')],
         )
 
+    def _route_goal(self):
+        return np.asarray(self.cone_stages[0]) if self.cone_stages else self.goal
+
     def _refresh_path(self, pose, now):
         recovery = self.path_recovery
         failure = recovery.update(pose[:2], now)
@@ -745,8 +765,9 @@ class Navigator(Node):
         if now < self.next_plan_at:
             return False
         grid = self._planning_grid()
+        route_goal = self._route_goal()
         radius = self.p('robot_radius_m') + self.p('safety_margin_m')
-        gx, gy = self.geom.cell(self.goal)
+        gx, gy = self.geom.cell(route_goal)
         if (
             0 <= gy < grid.shape[0]
             and 0 <= gx < grid.shape[1]
@@ -758,7 +779,7 @@ class Navigator(Node):
         planner = plan_observed_path if self.p('online_mapping') else plan_path
         normal_path, free, error = None, None, None
         try:
-            normal_path, free = planner(grid, self.geom, pose[:2], self.goal, radius)
+            normal_path, free = planner(grid, self.geom, pose[:2], route_goal, radius)
         except ValueError as exc:
             error = str(exc)
 
@@ -766,7 +787,7 @@ class Navigator(Node):
         # exploration path must not interrupt an established wall-following step.
         complete = (
             normal_path is not None
-            and np.linalg.norm(normal_path[-1] - self.goal) < 1e-6
+            and np.linalg.norm(normal_path[-1] - route_goal) < 1e-6
         )
         can_leave_wall = recovery.active and complete
         use_normal = normal_path is not None and (
@@ -791,7 +812,7 @@ class Navigator(Node):
                     raise ValueError(error)
                 recovery.begin(pose[:2], now)
                 path, free = wall_follow_path(
-                    grid, self.geom, pose[:2], self.goal, radius, recovery
+                    grid, self.geom, pose[:2], route_goal, radius, recovery
                 )
                 reason = 'WALL_RECOVERY'
             except ValueError as exc:
@@ -877,6 +898,12 @@ class Navigator(Node):
         return waypoint
 
     def _follow_waypoint(self, pose, waypoint, now):
+        crossing = None
+        if self.p('online_mapping') and not self.path_recovery.active:
+            from haic_navigation.cone_door import crossing_target
+            crossing = crossing_target(pose, self._route_goal(), self.free, self.geom, self.observations)
+            if crossing is not None:
+                waypoint = crossing
         delta = np.asarray(waypoint) - pose[:2]
         error = wrap_angle(math.atan2(delta[1], delta[0]) - pose[2])
         max_vx = self.p('max_vx')
@@ -890,11 +917,13 @@ class Navigator(Node):
         desired = waypoint_command(
             pose,
             waypoint,
-            self.goal,
+            self._route_goal(),
             max_vx,
             self.p('max_wz'),
             min_vx=min(0.11, self.p('max_vx')),
         )
+        if crossing is not None and abs(error) > 0.23:
+            desired = (0.0, desired[1])
         if self.path_recovery.active and abs(error) > self.path_recovery.align_tolerance_rad:
             desired = (0.0, desired[1])
         self._send_motion(desired, pose, now)
