@@ -63,6 +63,36 @@ def choose_end(node, sensors, local, ends, cup):
     return length
 
 
+def finish_grip(node, sensors, pub, msg, last):
+    """At the end of the placement loop, check the jaws before returning."""
+    deadline = time.monotonic() + 3.0
+    sent = 0
+    while time.monotonic() < deadline and node.context.ok() and pub.get_subscription_count():
+        try:
+            _, _, state = sensors.observation(min(deadline, time.monotonic() + 0.6))
+        except TimeoutError:
+            break
+        if sensors.observation_stamp <= last:
+            time.sleep(0.02)
+            continue
+        last = sensors.observation_stamp
+        gap = abs(state[6] - state[7])
+        if not np.isfinite(gap):
+            break
+        if gap > 0.055:
+            node.log(f"[place] Jaws open ({gap*1000:.1f} mm), sent {sent} release commands")
+            return True
+        if time.monotonic() >= deadline or not node.context.ok() or not pub.get_subscription_count():
+            break
+        if not sent:
+            node.log(f"[place] Final release, gap={gap*1000:.1f} mm")
+        pub.publish(msg(data=world_command([0., 0., 0., 0., 0., 0., -1.])))
+        sent += 1
+        time.sleep(0.1)
+    node.log("[place] Final release not confirmed")
+    return False
+
+
 def place(node, sensors, pub, msg, end, box, mask, grasp):
     """Estimate the opening and pencil from RGB, then align, lower, release and retract."""
     cam = yaml.safe_load(Path(__file__).resolve().parents[1].joinpath("robot.yaml").read_text())[
@@ -141,6 +171,8 @@ def place(node, sensors, pub, msg, end, box, mask, grasp):
             if opened > 8 and gap > 0.055:
                 step[2] = 0.15
             if opened >= 32:
+                if gap <= 0.055:
+                    finish_grip(node, sensors, pub, msg, last)
                 return
         else:
             target = cup.copy()
@@ -160,4 +192,9 @@ def place(node, sensors, pub, msg, end, box, mask, grasp):
             )
         pub.publish(msg(data=world_command(step)))
         time.sleep(max(0.0, tick + 0.10 - time.monotonic()))
-    node.log("[place] Stopped at placement limit")
+    reason = "time limit" if time.monotonic() >= end else "step limit"
+    if not pub.get_subscription_count():
+        node.log("[place] Command subscriber disconnected")
+        return
+    node.log(f"[place] Reached {reason}, checking final grip")
+    finish_grip(node, sensors, pub, msg, last)
