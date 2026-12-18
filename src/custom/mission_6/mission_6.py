@@ -14,6 +14,18 @@ if str(SRC_ROOT) not in sys.path:
 from mission_api import FAIL, Mission, MissionResult, run_standalone  # noqa: E402
 
 
+def shot_pose_failed(outcome, stages):
+    reason = outcome.get('reason')
+    return reason in {
+        'shot_observation_interrupted', 'shot_retry_sensor_unavailable',
+        'shot_stance_unstable', 'unstable_shot_alignment', 'shot_alignment_timeout',
+        'shot_pause_failed',
+    } or (reason is None and (
+        stages.get('alignment', {}).get('reason') == 'alignment_timeout'
+        or stages.get('pause', {}).get('succeeded') is False
+    ))
+
+
 class Mission6(Mission):
     MISSION = 6
 
@@ -110,6 +122,7 @@ class Mission6(Mission):
         stages = {}
         visual = getattr(self, '_sensor_behaviour', None)
         recover_stages = visual is not None and self.params.get('stage_recovery', False)
+        self._tap_stance_correction_used = False
         started = None
         if recover_stages:
             try:
@@ -143,7 +156,26 @@ class Mission6(Mission):
                         stages['transport_second_recovery'] = second
                         result = second
             if not result['succeeded']:
-                return dict(succeeded=False, reason=result['reason'], stages=stages)
+                failed_while_positioning = result['reason'] in {
+                    'touch_limit', 'tap_alignment:alignment_timeout',
+                    'tap_alignment:strike_track_requires_observation', 'tap_pause_failed',
+                    'tap_stance_retry_limit', 'no_fresh_ankle_tf', 'stance_step_blocked',
+                    'two_touches_without_progress', 'transport_observation_interrupted',
+                    'transport_recovery_unavailable', 'tap_recovery_failed',
+                    'too_close_to_keeper', 'outside_shot_angle',
+                }
+                if (failed_while_positioning and self.params.get('use_shot_window')
+                        and self.params.get('close_shots')):
+                    deadline = ordinary['start_sim_sec'] + transport_options.get('max_seconds', 1500.)
+                    confirmed = self._confirm_shot_region(
+                        goal_xy, pre_shot_xy, visual, progress, transport_options, deadline,
+                        'confirm_shot_region_after_transport_failure',
+                    )
+                    stages['shot_region_after_transport_failure'] = confirmed
+                    if confirmed['succeeded']:
+                        result = confirmed
+                if not result['succeeded']:
+                    return dict(succeeded=False, reason=result['reason'], stages=stages)
 
         try:
             outcome = self.finish_shot(
@@ -160,14 +192,7 @@ class Mission6(Mission):
             outcome = dict(succeeded=False, reason='shot_observation_interrupted', stages=stages)
             stages['shot_recovery_error'] = str(error)
 
-        alignment_failure = stages.get('alignment', {}).get('reason')
-        failure_reason = outcome.get('reason')
-        retryable = failure_reason in {
-            'shot_observation_interrupted', 'shot_retry_sensor_unavailable',
-            'shot_stance_unstable', 'unstable_shot_alignment',
-        } or (failure_reason is None and (
-            alignment_failure == 'alignment_timeout' or stages.get('pause', {}).get('succeeded') is False
-        ))
+        retryable = shot_pose_failed(outcome, stages)
         kick = stages.get('kick')
         kick_interrupted = (
             kick is not None and not kick.get('succeeded') and motion_interrupted(kick['reason'])
@@ -205,20 +230,30 @@ class Mission6(Mission):
                         return dict(succeeded=False, reason='ball_changed_after_interrupted_kick', stages=stages)
                 if kick is not None:
                     stages['kick_before_pose_recovery'] = stages.pop('kick')
-                return self.finish_shot(
+                outcome = self.finish_shot(
                     goal_xy=goal_xy, progress=progress, shoot_when=shoot_when, stages=stages,
                 )
             except KeeperOpeningTimeout as error:
                 if 'shot_retry' in stages:
                     stages['shot_retry']['pose_recovery_wait_error'] = str(error)
-                    return dict(succeeded=False, reason='shot_retry_no_keeper_opening', stages=stages)
+                    deadline = ordinary['start_sim_sec'] + transport_options.get('max_seconds', 1500.)
+                    return self._shoot_without_keeper_forecast(
+                        goal_xy, pre_shot_xy, visual, stages, progress, transport_options, deadline)
                 if self.params.get('retry_shot_with_tap') and self.params.get('close_shots'):
                     stages['shot_retry'] = {'reason': str(error)}
                     return self._retry_shot(goal_xy, pre_shot_xy, visual, stages, progress, shoot_when, transport_options)
                 raise
             except (TimeoutError, ApproachBlocked) as error:
                 stages['shot_recovery_error'] = str(error)
-                return dict(succeeded=False, reason='shot_pose_recovery_unavailable', stages=stages)
+                outcome = dict(succeeded=False, reason='shot_observation_interrupted', stages=stages)
+        if (recover_stages and not outcome['succeeded'] and 'kick' not in stages
+                and 'shot_retry' not in stages and shot_pose_failed(outcome, stages)
+                and self.params.get('retry_shot_with_tap') and self.params.get('close_shots')):
+            reason = outcome.get('reason') or stages.get('alignment', {}).get('reason')
+            stages['shot_retry'] = dict(reason=reason or 'shot_pose_recovery_failed', trigger='shot_pose')
+            if progress:
+                progress(dict(stage='retry_shot_after_pose_failure', **stages['shot_retry']))
+            return self._retry_shot(goal_xy, pre_shot_xy, visual, stages, progress, shoot_when, transport_options)
         return outcome
 
     def _attempt_transport(self, goal_xy, pre_shot_xy, progress, options, started):
@@ -319,17 +354,19 @@ class Mission6(Mission):
                        ('transport', 'transport_recovery', 'transport_second_recovery'))
         if transport_options.get('stop_requested') and transport_options['stop_requested']():
             return dict(succeeded=False, reason='stop_requested', stages=stages)
-        now, _, _ = visual.root()
-        budget = transport_options.get('max_seconds', 1500.) - (now - ordinary.get('start_sim_sec', now))
-        if attempts >= transport_options.get('max_touches', 45) or budget <= 0.:
-            return dict(succeeded=False, reason='shot_retry_budget_exhausted', stages=stages)
+        recover = self.params.get('stage_recovery', False)
         try:
-            observed_at = self._refresh_scoring_view(visual, progress, 'reobserve_for_shot_retry', timeout=min(35., budget))
-            budget -= observed_at - now
-            if budget <= 0.:
+            now, _, _ = visual.root()
+            end = ordinary.get('start_sim_sec', now) + transport_options.get('max_seconds', 1500.)
+            if end <= now:
                 return dict(succeeded=False, reason='shot_retry_budget_exhausted', stages=stages)
-            options = dict(transport_options, shot_retry=True, max_touches=1, max_seconds=budget)
-            recover = self.params.get('stage_recovery', False)
+            observed_at = self._refresh_scoring_view(
+                visual, progress, 'reobserve_for_shot_retry', timeout=min(35., end-now))
+            if end <= observed_at:
+                return dict(succeeded=False, reason='shot_retry_budget_exhausted', stages=stages)
+            taps_left = max(0, transport_options.get('max_touches', 45) - attempts)
+            options = dict(transport_options, shot_retry=True, max_touches=min(1, taps_left),
+                           max_seconds=end-observed_at)
             retry_transport = self._attempt_transport(goal_xy, pre_shot_xy, progress, options,
                                                       observed_at if recover else None)
         except (TimeoutError, ApproachBlocked) as error:
@@ -345,12 +382,64 @@ class Mission6(Mission):
         if not retry_transport['succeeded']:
             return dict(succeeded=False, reason=retry_transport['reason'], stages=stages)
         try:
+            if (stages['shot_retry'].get('trigger') == 'shot_pose'
+                    and not tap_attempts(stages['retry_transport'])
+                    and not tap_attempts(stages.get('retry_transport_recovery', {}))):
+                if progress:
+                    progress(dict(stage='reapproach_ball_for_shot'))
+                visual.prepare_approach(goal_xy)
             return self.finish_shot(goal_xy=goal_xy, progress=progress, shoot_when=shoot_when, stages=stages)
         except KeeperOpeningTimeout as error:
             stages['shot_retry']['second_wait_error'] = str(error)
-            return dict(succeeded=False, reason='shot_retry_no_keeper_opening', stages=stages)
+            if not recover or 'kick' in stages:
+                return dict(succeeded=False, reason='shot_retry_no_keeper_opening', stages=stages)
+            return self._shoot_without_keeper_forecast(
+                goal_xy, pre_shot_xy, visual, stages, progress, transport_options, end)
         except (TimeoutError, ApproachBlocked) as error:
             stages['shot_retry']['second_shot_error'] = str(error)
+            return dict(succeeded=False, reason='shot_retry_sensor_unavailable', stages=stages)
+
+    def _confirm_shot_region(self, goal_xy, pre_shot_xy, visual, progress, options, deadline, stage):
+        from .perception.behaviour import ApproachBlocked
+
+        if options.get('stop_requested') and options['stop_requested']():
+            return dict(succeeded=False, reason='stop_requested')
+        try:
+            remaining = deadline - visual.root()[0]
+            if remaining <= 0.:
+                return dict(succeeded=False, reason='shot_retry_budget_exhausted')
+            observed_at = self._refresh_scoring_view(visual, progress, stage, timeout=min(35., remaining))
+            remaining = deadline - observed_at
+            if remaining <= 0.:
+                return dict(succeeded=False, reason='shot_retry_budget_exhausted')
+            options = dict(options, max_touches=0, max_seconds=remaining, shot_retry=True)
+            return self._attempt_transport(goal_xy, pre_shot_xy, progress, options, observed_at)
+        except (TimeoutError, ApproachBlocked) as error:
+            return dict(succeeded=False, reason='shot_retry_sensor_unavailable', error=str(error))
+
+    def _shoot_without_keeper_forecast(self, goal_xy, pre_shot_xy, visual, stages,
+                                       progress, transport_options, deadline):
+        from .perception.behaviour import ApproachBlocked
+
+        if 'kick' in stages:
+            return dict(succeeded=False, reason='shot_already_attempted', stages=stages)
+        retry = stages['shot_retry']
+        if retry.get('untimed_fallback_attempted'):
+            return dict(succeeded=False, reason='shot_retry_no_keeper_opening', stages=stages)
+        retry['untimed_fallback_attempted'] = True
+        geometry = self._confirm_shot_region(
+            goal_xy, pre_shot_xy, visual, progress, transport_options, deadline,
+            'reobserve_for_shot_without_forecast',
+        )
+        stages['shot_without_forecast_geometry'] = geometry
+        if not geometry['succeeded']:
+            return dict(succeeded=False, reason=geometry['reason'], stages=stages)
+        if progress:
+            progress(dict(stage='prepare_shot_without_keeper_forecast'))
+        try:
+            return self.finish_shot(goal_xy=goal_xy, progress=progress, stages=stages)
+        except (TimeoutError, ApproachBlocked) as error:
+            stages['shot_retry']['untimed_shot_error'] = str(error)
             return dict(succeeded=False, reason='shot_retry_sensor_unavailable', stages=stages)
 
     def finish_shot(self, *, goal_xy, progress=None, shoot_when=None, stages=None):
@@ -372,6 +461,22 @@ class Mission6(Mission):
             if progress:
                 progress(dict(stage=stage, **details))
 
+        def in_shot_pose(check, position_limit):
+            return (
+                abs(check['front_m'] - (.30 if front is None else front)) <= position_limit
+                and abs(check['left_m'] - left) <= position_limit
+                and abs(check['yaw_error_deg']) <= 3.
+            )
+
+        def settled_placement():
+            check = placement(self, goal_xy, strike=True)
+            check['accepted'] = in_shot_pose(check, tolerance)
+            if stance_bounds:
+                check['stance_accepted'] = stance_ok(check['stance'], stance_bounds)
+                check['accepted'] = check['accepted'] and check['stance_accepted']
+            return check
+
+        wait_for_keeper = shoot_when is not None and not self.params.get('balance_probe_taps')
         refresh_observation = visual is not None
         retried_uncertain_track = False
         for attempt in range(3 if visual is not None or front is not None else 1):
@@ -394,9 +499,21 @@ class Mission6(Mission):
                     refresh_observation = True
                     emit('retry_shot_observation', attempt=attempt)
                     continue
-                return dict(succeeded=False,stages=stages)
+                near_shot_pose = (
+                    visual is not None and self.params.get('stage_recovery')
+                    and alignment.reason == 'alignment_timeout'
+                    and alignment.final_position_error_m <= 2. * tolerance
+                    and abs(alignment.final_yaw_error_deg) <= 3.
+                )
+                if not near_shot_pose:
+                    reason = 'shot_alignment_timeout' if alignment.reason == 'alignment_timeout' else alignment.reason
+                    return dict(succeeded=False, reason=reason, stages=stages)
+                # The controller's finer convergence goal may expire while the
+                # settled pose is still eligible for the original release check.
+                emit('recheck_settled_pose_after_alignment_timeout', attempt=attempt)
             emit('one_second_pause');stages['pause']=self.hold_still(seconds=1.)
-            if not stages['pause']['succeeded']:return dict(succeeded=False,stages=stages)
+            if not stages['pause']['succeeded']:
+                return dict(succeeded=False, reason='shot_pause_failed', stages=stages)
             if visual is not None and stance_bounds:
                 stance = measure_stance(visual, stages['pause']['end_sim_sec'])
                 accepted = stance_ok(stance, stance_bounds)
@@ -415,23 +532,33 @@ class Mission6(Mission):
                     if self.params.get('keeper_memory'):
                         visual.keeper_anchor = capture_keeper(visual)
                     continue
-            if shoot_when and not self.params.get('balance_probe_taps'):
-                emit('wait_for_shot');stages['shot_wait']=shoot_when(self)
             if visual is None:
+                if wait_for_keeper:
+                    emit('wait_for_shot')
+                    stages['shot_wait'] = shoot_when(self)
                 break
+            shot_wait = None
             try:
-                check=placement(self,goal_xy,strike=True)
+                check = settled_placement()
+                if wait_for_keeper:
+                    # A borderline precheck must not consume every shot attempt
+                    # before timing is evaluated. The final release gate is exact.
+                    within_precheck_margin = (
+                        in_shot_pose(check, 2. * tolerance) and check.get('stance_accepted') is not False
+                    )
+                    emit('shot_precheck', attempt=attempt, wait_eligible=within_precheck_margin, **check)
+                    if within_precheck_margin:
+                        emit('wait_for_shot')
+                        shot_wait = shoot_when(self)
+                        stages['shot_wait'] = shot_wait
+                        check = settled_placement()
             except StrikeObservationUnavailable:
                 refresh_observation = True
                 emit('retry_shot_observation', attempt=attempt)
                 continue
-            check['accepted']=(abs(check['front_m']-(.30 if front is None else front))<=tolerance and
-                               abs(check['left_m']-left)<=tolerance and abs(check['yaw_error_deg'])<=3.)
-            if stance_bounds:
-                check['stance_accepted'] = stance_ok(check['stance'], stance_bounds)
-                check['accepted'] = check['accepted'] and check['stance_accepted']
-            stages.setdefault('shot_checks',[]).append(check)
-            if progress:progress(dict(stage='shot_check',attempt=attempt,**check,**stages.get('shot_wait',{})))
+            if not wait_for_keeper or shot_wait is not None:
+                stages.setdefault('shot_checks', []).append(check)
+                emit('shot_check', attempt=attempt, **check, **(shot_wait or {}))
             if check['accepted']:break
             if stance_bounds and not check['stance_accepted'] and attempt < 2:
                 if not step_back(visual, attempt):
@@ -467,6 +594,7 @@ class Mission6(Mission):
                 'balance_recovery': True,
                 'shot_balance_handoff': True,
                 'tap_stance_bounds': (0.18, 0.245),
+                'correct_tap_stance': True,
                 'use_shot_window': True,
                 'scan_tap_alignment': True,
                 'close_shots': True,
@@ -506,7 +634,13 @@ class Mission6(Mission):
                     arrival = navigator.go_to_landmark(landmark, yaw=pi)
                     # A changed localization session invalidates the previous
                     # route. Replan once from a fresh pose before entering.
-                    if arrival.reason == 'LANDMARK_ROUTE_LOCALIZATION_CHANGED':
+                    if arrival.state != 'CANCELED' and (
+                        arrival.reason in {
+                            'LANDMARK_ROUTE_LOCALIZATION_CHANGED',
+                            'LANDMARK_ROUTE_POSITION_OR_SESSION_CHANGED',
+                        }
+                        or arrival.reason.startswith(('ROUTE_POSITION_UNAVAILABLE:', 'navigation not ready:'))
+                    ):
                         progress(dict(stage='replan_field_route', reason=arrival.reason))
                         arrival = navigator.go_to_landmark(landmark, yaw=pi)
                 finally:

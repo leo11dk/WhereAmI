@@ -11,7 +11,8 @@ import threading
 import time
 import numpy as np
 from scipy.spatial.transform import Rotation
-from .kick_alignment import StrikeObservationUnavailable
+from .kick_alignment import StrikeObservationUnavailable, kick_pose, wrap
+from . import tap_stance
 from .kick_client import stamp_seconds
 
 
@@ -84,6 +85,88 @@ def tap_attempts(report):
     return max(report.get('touches', 0), sent)
 
 
+def tap_pose_errors(visual, snapshot, options):
+    now, root, ball, yaw = snapshot
+    goal = options['goal_xy']
+    if options['strike'] and options['follow_goal'] and visual.node.params.get('follow_registered_goal'):
+        goal = visual.registered_goal(now, goal)
+    target, heading = kick_pose(ball['p'][:2], goal, options['front_m'], options['left_m'],
+                                options['heading_bias_deg'])
+    dx, dy = root['p'][:2] - target
+    return dict(position_error_m=math.hypot(dx, dy),
+                lateral_error_m=-math.sin(heading) * dx + math.cos(heading) * dy,
+                yaw_error_deg=math.degrees(wrap(heading - yaw)))
+
+
+def within_tap_alignment(errors, position_m, yaw_deg):
+    return errors['position_error_m'] <= position_m and abs(errors['yaw_error_deg']) <= yaw_deg
+
+
+def within_tap_correction(errors, limits, allow_wider_pose, front_m):
+    if within_tap_alignment(errors, *limits):
+        return True
+    if not allow_wider_pose:
+        return False
+    # Yaw and lateral displacement can push the ball in the same direction.
+    lateral = abs(errors['lateral_error_m']) + front_m * abs(math.sin(math.radians(errors['yaw_error_deg'])))
+    return within_tap_alignment(errors, max(limits[0], .03), max(limits[1], 3.)) and lateral <= .023
+
+
+def correct_tap_stance(node, visual, alignment, options, bounds, event, emit, stop_requested,
+                       *, allow_wider_pose=False):
+    before = alignment.snapshot(strike=options['strike'])
+    limits = options['position_tolerance_m'], options['yaw_tolerance_deg']
+    before_errors = tap_pose_errors(visual, before, options)
+    if not within_tap_correction(before_errors, limits, allow_wider_pose, options['front_m']):
+        emit('tap_stance_correction_skipped', reason='tap_pose_outside_tolerance', **before_errors)
+        return None
+    _, root, ball, yaw = before
+    dx, dy = ball['p'][:2] - root['p'][:2]
+    ball_left = math.cos(yaw) * dy - math.sin(yaw) * dx
+    emit('try_local_tap_stance_correction', **before_errors)
+    travel_limit = .045 if allow_wider_pose else min(.012, limits[0] / 2.)
+    if not tap_stance.widen_stance(visual, bounds, ball_left_m=ball_left, travel_limit_m=travel_limit,
+                                   full_step=allow_wider_pose, stop_requested=stop_requested):
+        emit('tap_stance_correction_skipped', reason='no_safe_lateral_motion')
+        return None
+
+    for check in range(2):
+        if stop_requested and stop_requested():
+            return None
+        pause = node.hold_still(seconds=1., max_seconds=3.)
+        event['stance_correction_pause'] = pause
+        if not pause['succeeded']:
+            emit('tap_stance_correction_result', accepted=False, reason='not_stationary')
+            return None
+        observation = tap_stance.measure_stance(visual, pause['end_sim_sec'])
+        after = alignment.snapshot(strike=options['strike'])
+        stance_accepted = tap_stance.stance_ok(observation, bounds)
+        errors = tap_pose_errors(visual, after, options)
+        ball_displacement = math.dist(ball['p'][:2], after[2]['p'][:2])
+        ball_unchanged = ball_displacement <= .015
+        pose_accepted = within_tap_correction(errors, limits, allow_wider_pose, options['front_m']) and ball_unchanged
+        accepted = stance_accepted and pose_accepted
+        result = dict(observation=observation, stance_accepted=stance_accepted, pose_accepted=pose_accepted,
+                      accepted=accepted, ball_displacement_m=ball_displacement, **errors)
+        event['stance_correction'] = result
+        emit('tap_stance_correction_result', check=check + 1, **result)
+        if accepted:
+            event['pause'] = pause
+            return after
+        if (check or not allow_wider_pose or not stance_accepted or not ball_unchanged
+                or not within_tap_alignment(errors, .045, 4.5)):
+            return None
+
+        # A widened stance may need only a small re-centering, with no retreat.
+        emit('recenter_after_tap_stance_correction', **errors)
+        local = dict(options, position_tolerance_m=.024, yaw_tolerance_deg=2.)
+        re_centered = node.align_for_kick(**local, max_seconds=2.5, fine_pulses=True)
+        if not re_centered.succeeded:
+            emit('tap_stance_recenter_failed', reason=re_centered.reason)
+            return None
+    return None
+
+
 def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
               front_m=.155,left_m=-.10,heading_bias_deg=15.,position_tolerance_m=.006,
               progress=None,stop_requested=None,fine_pulses=False,shot_retry=False):
@@ -100,11 +183,18 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
     visual = getattr(node, '_sensor_behaviour', None)
     close_shots = visual is not None and node.params.get('close_shots', False)
     check_after_last_tap = shot_retry or bool(visual and node.params.get('stage_recovery'))
+    last_tap_end = None
     for index in range(max_touches + int(check_after_last_tap)):
         if stop_requested and stop_requested():reason='stop_requested';break
         if time.monotonic()>deadline or estimates.clock-start>max_seconds:reason='transport_timeout';break
-        if getattr(node,'_sensor_behaviour',None):
-            node._sensor_behaviour.ensure_ball(after=-1)
+        if visual is not None:
+            observation_after = -1. if last_tap_end is None else last_tap_end
+            observed_at = (None if last_tap_end is None else
+                           visual.fresh_post_tap_observation(float(estimates.clock), observation_after))
+            if observed_at is None:
+                visual.ensure_ball(after=observation_after)
+            else:
+                emit('reuse_post_tap_observation', observed_at=observed_at)
             # Re-observed goal geometry shares the current ball/odometry frame.
             # Refresh both arrays in place so score_goal's final shot also uses
             # the newer observation instead of accumulating a stale map target.
@@ -208,7 +298,6 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
                 break
             remaining = gap - 1.5
             tap_goal = close_tap_target(p, observed['normal'], observed['axis'], gap, lateral)
-        from .tap_stance import measure_stance, stance_ok, step_back
         bounds=getattr(node,'params',{}).get('tap_stance_bounds')
         if bounds and not getattr(node,'_sensor_behaviour',None):
             reason='missing_stance_sensors'
@@ -217,13 +306,15 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
         stages.append(event)
         track_strike = bool(visual and node.params.get('scan_tap_alignment') and remaining < 1.7)
         alignment = node._prepare_alignment()
+        alignment_options = dict(goal_xy=tap_goal, front_m=front_m, left_m=left_m,
+                                 heading_bias_deg=heading_bias_deg, position_tolerance_m=position_tolerance_m,
+                                 yaw_tolerance_deg=1., strike=track_strike, follow_goal=tap_goal is goal)
+        correction_available = (node.params.get('correct_tap_stance', False)
+                                and not getattr(node, '_tap_stance_correction_used', False))
         for attempt in range(4):
             emit('align_for_tap', remaining_m=remaining, attempt=attempt, scan_tracking=track_strike)
             try:
-                a = node.align_for_kick(goal_xy=tap_goal, front_m=front_m, left_m=left_m,
-                    heading_bias_deg=heading_bias_deg, position_tolerance_m=position_tolerance_m,
-                    yaw_tolerance_deg=1., max_seconds=35., fine_pulses=fine_pulses,
-                    strike=track_strike, follow_goal=tap_goal is goal)
+                a = node.align_for_kick(**alignment_options, max_seconds=35., fine_pulses=fine_pulses)
                 event['alignment'] = asdict(a)
                 if not a.succeeded:
                     reason = 'tap_alignment:' + a.reason
@@ -235,19 +326,34 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
                     reason = 'tap_pause_failed'
                     break
                 if bounds:
-                    observation = measure_stance(visual, h['end_sim_sec'])
-                    accepted = stance_ok(observation, bounds)
+                    observation = tap_stance.measure_stance(visual, h['end_sim_sec'])
+                    accepted = tap_stance.stance_ok(observation, bounds)
                     event['stance_checks'].append(dict(observation=observation, accepted=accepted))
                     emit('tap_stance_check', observation=observation, accepted=accepted, attempt=attempt)
                     if not accepted:
                         if observation is None:
                             reason = 'no_fresh_ankle_tf'
                             break
+                        width = observation['width_m']
+                        if correction_available and bounds[0] - .035 <= width < bounds[0]:
+                            # Keep this attempt spent across transport recovery until a tap completes.
+                            correction_available = False
+                            node._tap_stance_correction_used = True
+                            corrected = correct_tap_stance(
+                                node, visual, alignment, alignment_options, bounds, event, emit, stop_requested,
+                                allow_wider_pose=close_shots and remaining >= 1.7)
+                            if stop_requested and stop_requested():
+                                reason = 'stop_requested'
+                                break
+                            if corrected is not None:
+                                t, r, b, y = corrected
+                                reason = 'touch_limit'
+                                break
                         if attempt == 3:
                             reason = 'tap_stance_retry_limit'
                             break
                         emit('step_back_for_stance', attempt=attempt)
-                        if not step_back(visual, attempt):
+                        if not tap_stance.step_back(visual, attempt):
                             reason = 'stance_step_blocked'
                             break
                         continue
@@ -294,6 +400,7 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
         emit('tap')
         k=node.tap(wall_timeout=240.);event['tap']=asdict(k)
         if not k.succeeded:reason='tap_execution:'+k.reason;break
+        node._tap_stance_correction_used = False
         emit('settle_after_release')
         event['release_recovery']=node._tap_controller.wait_standing()
         if estimates.respawns!=respawns_before:raise RuntimeError('robot_respawned_after_tap')
@@ -304,6 +411,7 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
         if not h['succeeded']:reason='tap_recovery_failed';break
         _,r,b,y=node._prepare_alignment().snapshot();after=b['p'][:2].copy();advance=float((after-before)@direction)
         event.update(ball_after=after.tolist(),advance_m=advance);rows.append(event)
+        last_tap_end = k.end_sim_sec
         emit('tap_complete',advance_m=advance,ball_position=after.tolist())
         stagnant=stagnant+1 if advance<.03 else 0
         if stagnant>=2:reason='two_touches_without_progress';break

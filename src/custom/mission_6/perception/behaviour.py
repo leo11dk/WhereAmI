@@ -4,6 +4,7 @@ import json,math,time,threading
 import numpy as np
 from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import LaserScan
+from geometry_msgs.msg import Vector3Stamped
 from std_msgs.msg import String
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -30,9 +31,16 @@ class VisualBehaviour:
   self.node=node;self.cv=threading.Condition();self.status={};self.scan=None;self.progress=progress;self.history=[]
   self.epoch=None;self.epoch_error=None;self.start_respawns=node.prepare_ball_estimates().respawns
   self.keeper_history = deque(maxlen=66)
+  self.tap_stance = None
   self.group=ReentrantCallbackGroup()
   self.subs=[node.create_subscription(String,'/mission6/perception_status',self.on_status,10,callback_group=self.group),
-    node.create_subscription(LaserScan,'/scan',self.on_scan,qos_profile_sensor_data,callback_group=self.group)]
+    node.create_subscription(LaserScan,'/scan',self.on_scan,qos_profile_sensor_data,callback_group=self.group),
+    node.create_subscription(Vector3Stamped,'/mission6/tap_stance',self.on_tap_stance,
+                             qos_profile_sensor_data,callback_group=self.group)]
+ def on_tap_stance(self,m):
+  stamp=m.header.stamp
+  self.tap_stance=dict(time=stamp.sec+stamp.nanosec*1.e-9,width_m=m.vector.x,
+                       stagger_m=m.vector.y,sole_height_difference_m=m.vector.z)
  def on_status(self,m):
   try:d=json.loads(m.data)
   except ValueError:return
@@ -132,8 +140,21 @@ class VisualBehaviour:
    if not self.node.params.get('stage_recovery'):
     raise
   self.emit('retry_survey_from_wider_view')
-  self._widen_view()
-  return self._survey(timeout_sim, turn_direction=-1., after_goal=after_goal)
+  try:
+   self._widen_view()
+  except (ObservationTimeout, ApproachBlocked):
+   self.node.stop()
+   self.emit('retry_survey_from_current_position')
+  try:
+   return self._survey(timeout_sim, turn_direction=-1., after_goal=after_goal)
+  except ObservationTimeout:
+   self.node.stop()
+   goal = self.status.get('goal')
+   if not goal or (after_goal is not None and goal['observed_at'] <= after_goal):
+    raise
+   self.emit('search_ball_from_confirmed_goal')
+   self.ensure_ball(timeout_sim=min(35., timeout_sim))
+   return self.status['goal']
 
  def _widen_view(self):
   start, root, yaw = self.wait_root()
@@ -267,6 +288,18 @@ class VisualBehaviour:
   self.node.stop();self.emit('ball_and_goal_recognized',goal=self.status['goal'],ball=self.status['ball_position'])
   self.ensure_ball(after=-1)
   return self.status['goal']
+ def fresh_post_tap_observation(self, now, after):
+  """Return the timestamp of a current RGB-D ball observation after a tap."""
+  self.check_epoch()
+  status = self.status
+  epoch = status.get('odom', {}).get('epoch')
+  observed_at = status.get('ball_observed_at')
+  if (epoch and epoch == self.epoch and status.get('root_ready')
+      and status.get('needs_reacquire') is False and status.get('ball_position') is not None
+      and observed_at is not None and observed_at > after and -.03 <= now-observed_at < 1.):
+   return observed_at
+  return None
+
  def ensure_ball(self,after=-1,maximum_age=1.0,timeout_sim=80,*,retreat_m=None,face_retreat_ball=False):
   """Back out of the near blind zone, then acquire a real post-action image."""
   start,root,yaw=self.wait_root();end=time.monotonic()+600;side=None

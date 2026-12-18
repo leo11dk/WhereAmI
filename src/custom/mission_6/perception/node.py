@@ -14,6 +14,7 @@ from rclpy.duration import Duration
 from rclpy.time import Time
 from tf2_ros import Buffer,TransformListener
 from nav_msgs.msg import Odometry
+from geometry_msgs.msg import Vector3Stamped
 from sensor_msgs.msg import Image,CameraInfo,Imu,LaserScan
 from std_msgs.msg import String
 from custom.mission_6.kick_policy import ImuAttitude
@@ -47,7 +48,7 @@ class SoccerPerception(Node):
   self.ball_association=BallAssociation()
   self.goal=None;self.keeper_history=deque(maxlen=120);self.needs_reacquire=True;self.last_motion=-1.
   self.lidar_keeper_history=deque(maxlen=100);self.last_keeper_scan=-1.
-  self.tap_stance=None
+  self.tap_stance=None;self.last_stance_pub=-1.
   self.tracking=TapTracking(output)
   self.strike_tracking=StrikeTracking()
   self.strike_scan_anchor=None;self.strike_scan_result=None;self.strike_scan_log=None
@@ -60,6 +61,7 @@ class SoccerPerception(Node):
   self.root_pub=self.create_publisher(Odometry,'/mission6/root_state',10);self.ball_pub=self.create_publisher(Odometry,'/mission6/ball_state',10)
   self.strike_pub=self.create_publisher(Odometry,'/mission6/strike_ball_state',10)
   self.status_pub=self.create_publisher(String,'/mission6/perception_status',10)
+  self.stance_pub=self.create_publisher(Vector3Stamped,'/mission6/tap_stance',qos_profile_sensor_data)
   for kind,topic,cb in [(Image,'/camera/color/image_raw',self.on_rgb),(Image,'/camera/depth/image_raw',self.on_depth),
      (CameraInfo,'/camera/camera_info',self.on_info),(Imu,'/imu',self.on_imu),(Odometry,'/odom',self.on_odom)]:
    self.create_subscription(kind,topic,cb,qos_profile_sensor_data,callback_group=self.group)
@@ -268,6 +270,15 @@ class SoccerPerception(Node):
    span=Rotation.from_euler('xyz',[roll,pitch,0.]).apply(ankles[0]-ankles[1])
    self.tap_stance=dict(time=min(foot_times),width_m=float(span[1]),stagger_m=float(span[0]),
                         sole_height_difference_m=abs(minima[0]-minima[1]))
+   if (t<self.last_stance_pub or t-self.last_stance_pub>=.049) and all(-.01<=t-foot_time<=.13 for foot_time in foot_times):
+    stance=Vector3Stamped()
+    stance.header.stamp=Time(nanoseconds=round(self.tap_stance['time']*1.e9)).to_msg()
+    stance.header.frame_id='pelvis'
+    stance.vector.x=self.tap_stance['width_m']
+    stance.vector.y=self.tap_stance['stagger_m']
+    stance.vector.z=self.tap_stance['sole_height_difference_m']
+    self.stance_pub.publish(stance)
+    self.last_stance_pub=t
    self.root=(t,position,rotation);self.history.append(self.root)
    if all(0 <= t-foot_time <= .13 for foot_time in foot_times):
     self.strike_tracking.update(min(foot_times),np.asarray(soles),position[:2])
