@@ -21,7 +21,7 @@ SRC_ROOT = Path(__file__).resolve().parents[2]
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from custom.common.landmarks import REGION_BOUNDS, Region, get_entrance
+from custom.common.landmarks import DOOR_GEOMETRY, REGION_BOUNDS, Region, get_entrance
 from custom.common.navigation_client import NavigationClient
 from custom.common.regions import region_at
 from custom.common.landmark_routes import plan_landmark_route, start_region
@@ -365,7 +365,12 @@ class Mission2(Mission):
                 d = door.y - pose.y
                 target = aligned_entry(pose, door)
             # Turning around on the threshold can sweep the body into the jamb.
-            near_entry = (0 <= d < 0.85 and abs(pose.x - door.x) <= 0.15
+            width = next(g.width_m for g in DOOR_GEOMETRY if g.landmark == door.id)
+            offset = abs(pose.x - door.x)
+            # Within one body radius of the sill do not request a U-turn
+            # when a forward crossing still fits the swept footprint.
+            in_opening = d <= 0.35 and width / 2 - offset >= 0.35 + 0.03 + 0.075
+            near_entry = (0 <= d < 0.85 and (offset <= 0.15 or in_opening)
                           and abs(remainder(pose.yaw - pi / 2, 2 * pi)) <= 0.35)
             if target is None and not near_entry:
                 stage = (door.x, door.y - 1.90)

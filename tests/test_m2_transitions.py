@@ -140,3 +140,42 @@ class TransitionTests(unittest.TestCase):
             if expected:
                 np.testing.assert_allclose(result,[15.5,24.8])
             self.assertLess(now[0],1.57)
+
+    def test_braking_does_not_report_success_and_resets_at_handoff(self):
+        self.accept()
+        n=self.node
+        for now,error in [(1.,.09),(1.3,.18),(1.4,.09),(1.8,.18)]:
+            n.last_pose=np.array([15.5,22.2,1.57-error])
+            n._settle_at_goal(.11,now)
+        self.assertEqual(self.events[-1],('command',(0.,0.)))
+        self.assertIsNone(n.arrival.since)
+        n._settle_at_goal(.11,2.2)
+        self.assertEqual(self.events[-1][0],'turn')
+        self.assertNotIn('done',[k for k,v in self.events])
+        n.state='IDLE'
+        n.goal_id=None
+        self.accept(cone=False)
+        self.assertEqual((n.heading_restarts,n.turn_brake_until,n.last_vy),(0,-math.inf,0.))
+
+    def test_side_step_sweeps_in_the_direction_of_translation(self):
+        self.accept()
+        n=self.node
+        n.command=lambda *args:self.events.append(('command',args))
+        n.last_pose=n.pose()
+        for which in ('scan','cloud'):
+            with self.subTest(which=which):
+                n.observations={key:(np.array([[15.5,22.2+(.49 if key==which else 1.2)]]),)
+                                for key in ('scan','cloud')}
+                n._checked_motion((.10,0.),(15.5,22.2,math.pi/2),2.,vector=(0.,.10))
+                self.assertEqual(n.reason,'LIVE_OBSTACLE_STOP')
+                self.assertEqual(self.events[-1],('command',(0.,0.)))
+
+    def test_side_step_requires_continuous_free_floor(self):
+        self.accept()
+        n=self.node
+        n.free=np.zeros_like(n.occupancy,dtype=bool)
+        n.last_tick=1.
+        n._request_replan=lambda *args:self.events.append(('replan',args))
+        n._cross_tight(n.pose(),.5,1.1)
+        self.assertEqual(self.events[-1][0],'replan')
+        self.assertEqual(self.events[-1][1][0],'PATH_SEGMENT_BLOCKED')

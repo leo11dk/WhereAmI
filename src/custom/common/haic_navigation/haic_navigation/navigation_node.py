@@ -631,7 +631,12 @@ class Navigator(Node):
         self.blocked_since = None
         self.last_tick = self.now()
         self.last_command = (0.0, 0.0)
+        self.last_vy = 0.0
         self.waypoint_best = None
+        # Repeated yaw acquisition needs a short braking interval.
+        # The success gate still requires continuous in-tolerance samples.
+        self.heading_restarts = 0
+        self.turn_brake_until = -math.inf
         self.arrival_radius = self.p('goal_tolerance_m')
         # A stationary camera pan has an orientation target, not a waypoint
         # to drive back to. Permit one step of drift only inside the room.
@@ -712,9 +717,10 @@ class Navigator(Node):
             self.reason = 'FOLLOWING_PATH'
         self.publish_status()
 
-    def command(self, vx, wz):
+    def command(self, vx, wz, vy=0.0):
         msg = Twist()
         msg.linear.x = float(vx)
+        self.last_vy = msg.linear.y = float(vy)
         msg.angular.z = float(wz)
         self.cmd_pub.publish(msg)
         self.last_command = (float(vx), float(wz))
@@ -915,9 +921,14 @@ class Navigator(Node):
                 # settling turn. Keep the original success gate and hold time.
                 if self.cone_mission:
                     if abs(error) <= tolerance:
+                        if self.heading_ok_at == -math.inf:
+                            self.heading_restarts += 1
+                            if self.heading_restarts >= 2:
+                                self.turn_brake_until = now + 0.65
                         self.heading_ok_at = now
-                    elif (abs(error) <= tolerance * 1.20
-                          and now - self.heading_ok_at <= 0.20):
+                    elif ((abs(error) <= tolerance * 1.20
+                           and now - self.heading_ok_at <= 0.20)
+                          or now < self.turn_brake_until):
                         self.command(0.0, 0.0)
                         self.arrival.update(now, math.inf, math.hypot(v.x, v.y), w.z)
                         self.reason = 'SETTLING_AT_GOAL'
@@ -1000,11 +1011,41 @@ class Navigator(Node):
             self.p('max_wz'),
             min_vx=min(0.11, self.p('max_vx')),
         )
-        if crossing is not None and abs(error) > 0.23:
-            desired = (0.0, desired[1])
+        if crossing is not None:
+            # The learned gait's first turn and first lateral step drift in
+            # opposite directions. Pick the one that goes toward the opening.
+            normal = self.p('robot_radius_m') + self.p('safety_margin_m')
+            narrow = self.cone_mission and self.plan_clearance < normal
+            axis = self._route_goal() - np.asarray(crossing)
+            right = axis[1] * delta[0] - axis[0] * delta[1]
+            if narrow and right > 0 and abs(error) < 1.05:
+                self._cross_tight(pose, error, now)
+                return
+            if abs(error) > 0.23:
+                vx = min(desired[0], 0.11) if narrow and abs(error) < 0.55 else 0.0
+                desired = (vx, desired[1])
         if self.path_recovery.active and abs(error) > self.path_recovery.align_tolerance_rad:
             desired = (0.0, desired[1])
         self._send_motion(desired, pose, now)
+
+    def _cross_tight(self, pose, error, now):
+        """Translate toward the checked opening without turning into the jamb."""
+        dt = max(0.0, min(now - self.last_tick, 0.2))
+        self.last_tick = now
+        speed = min(0.12, self.p('max_vx'))
+        command = np.array([math.cos(error), math.sin(error)]) * speed
+        prev = np.array([self.last_command[0], getattr(self, 'last_vy', 0.)])
+        command = prev + np.clip(command - prev, -self.p('max_accel') * dt,
+                                 self.p('max_accel') * dt)
+        speed = float(np.linalg.norm(command))
+        angle = pose[2] + math.atan2(command[1], command[0])
+        stop = speed + speed * speed / (2 * self.p('max_accel'))
+        aim = pose[:2] + stop * np.array([math.cos(angle), math.sin(angle)])
+        if not segment_free(self.free, self.geom, pose[:2], aim):
+            self._request_replan('PATH_SEGMENT_BLOCKED', now)
+            return
+        self._checked_motion((speed, 0.), (pose[0], pose[1], angle), now,
+                             vector=command)
 
     def _send_motion(self, desired, pose, now):
         dt = max(0.0, now - self.last_tick)
@@ -1016,6 +1057,9 @@ class Navigator(Node):
             self.p('max_accel'),
             self.p('max_angular_accel'),
         )
+        self._checked_motion(command, pose, now)
+
+    def _checked_motion(self, command, pose, now, vector=None):
         radius = self._clearance(pose, self.cone_mission) + 0.075
         collision = any(
             swept_collision(
@@ -1049,7 +1093,10 @@ class Navigator(Node):
             self.reason = (
                 'WALL_RECOVERY' if self.path_recovery.active else 'FOLLOWING_PATH'
             )
-        self.command(*command)
+        if vector is None:
+            self.command(*command)
+        else:
+            self.command(vector[0], command[1], vector[1])
 
     def wall_tick(self):
         if self.state == 'ACTIVE':
