@@ -6,8 +6,11 @@ import math
 import os
 import re
 import sys
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from pathlib import Path
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from custom.common.team_gpu import chat
 
 
 COLORS = ("blue", "green", "orange")
@@ -42,7 +45,6 @@ SYSTEM_PROMPT = """Extract the exact sequence of robot missions in the instructi
 Return one step for every requested mission, including actions in before/after
 clauses. For "A before B" or "Before B, do A", output A then B.
 For "A after B" or "After B, do A", output B then A.
-Expand every listed mission number. "Missions 3, 5 and 4" means three steps.
 Include the final action even when it is introduced by "finish with" or "finally".
 Close the steps array immediately after the last requested mission.
 
@@ -60,7 +62,7 @@ Use null for goal and color when they do not apply or the instruction omits them
 Use an empty steps array if the requested actions or their order cannot be determined.
 Keep every explicitly requested step. Do not infer additional missions, coordinates, or colors.
 Some instructions ask for only one or two missions. Mission 6 requires an explicit
-request to score in soccer, put the ball in the net, or run mission 6.
+request to score in soccer or put the ball in the net.
 """
 
 EXAMPLES = (
@@ -122,7 +124,11 @@ ROOM_SEQUENCE = re.compile(
     re.I,
 )
 NON_MOVEMENT_REQUEST = re.compile(
-    r"\bwithout\s+(?:moving|walking|delivering|doing anything)\b", re.I
+    r"\b(?:without\s+(?:moving|walking|delivering|doing anything)|do\s+not|don['’]t|"
+    r"skip|skipping|omit|cancel|do\s+nothing|stay\s+(?:still|put)|remain\s+still|"
+    r"never|avoid|unless|if|ignore|instead|disregard)\b|"
+    r"(?:^|[.!?]\s*)(?:what|where|when is|why|which|how|is there|tell me|describe)\b",
+    re.I,
 )
 ACTION_CUES = {
     1: re.compile(r"\b(?:walk(?:ing|ed|s)?|mov(?:e|es|ed|ing)|point|coordinates?)\b", re.I),
@@ -133,8 +139,7 @@ ACTION_CUES = {
     6: re.compile(r"\b(?:soccer|football|net|score|scoring|kick)\b", re.I),
 }
 MISSION_NUMBERS = re.compile(
-    r"\bmissions?\s+([1-6](?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)[1-6])*)\b",
-    re.I,
+    r"\bmissions?\s*(?:(?:no\.?|number|#)\s*)?(?:[1-6]|one|two|three|four|five|six)\b", re.I
 )
 ACTION_WORDS = {
     3: {"cliff", "gap", "gaps", "course", "chasm", "ravine", "traverse"},
@@ -142,52 +147,11 @@ ACTION_WORDS = {
     5: {"panda", "franka", "holder", "gripper", "manipulator", "pick", "place", "cup"},
     6: {"score", "scoring", "soccer", "football", "kick", "net"},
 }
-COMPETITION_PREFIX = "Please run mission "
-COMPETITION_SEPARATOR = ", then run mission "
-COORDINATE = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
-COMPETITION_GOAL = re.compile(rf"1 at \(({COORDINATE}),\s*({COORDINATE})\)")
-COMPETITION_COLOR = re.compile(r"2 for the (blue|green|orange) cone")
-COMPETITION_SCHEMA = {
-    "type": "object",
-    "required": ["order", "goal", "color"],
-    "additionalProperties": False,
-    "properties": {
-        "order": {
-            "type": "array",
-            "minItems": 6,
-            "maxItems": 6,
-            "items": {"type": "integer", "enum": [1, 2, 3, 4, 5, 6]},
-        },
-        "goal": {
-            "type": "array",
-            "minItems": 2,
-            "maxItems": 2,
-            "items": {"type": "number"},
-        },
-        "color": {"enum": list(COLORS)},
-    },
-}
-COMPETITION_PROMPTS = (
-    "Convert the command into JSON. The order field lists mission numbers in the exact order "
-    "they appear. The goal field copies x and y as written. The color field copies the cone "
-    "color. Read every clause.",
-    "Read the sentence left to right. For each mention of mission N, append N to order. "
-    "Copy the literal coordinate pair after at into goal. Copy the literal color word "
-    "before cone into color.",
-    """Extract the six mission numbers in the order written.
-Copy the two coordinates of mission 1 in x,y order and the cone color of mission 2.
-Example: Please run mission 3, then run mission 2 for the green cone, then run
-mission 4, then run mission 6, then run mission 5, then run mission 1 at (16, 10.5).
-Return {"order":[3,2,4,6,5,1],"goal":[16,10.5],"color":"green"} for that example.
-Use the values from the new instruction.
-""",
-)
-
 RETRY_PROMPT = """Convert the robot command to an ordered list of steps.
 Walking to (x, y) is mission 1 with goal [x, y]. Finding a colored cone is
 mission 2 with color copied from the command. Crossing the gaps is mission 3.
 Classroom delivery is mission 4, Panda pencil placement is mission 5, and
-scoring a soccer goal is mission 6. Copy explicit mission numbers when given.
+scoring a soccer goal is mission 6.
 A after B means B then A. A before B means A then B.
 Set fields that do not apply to null. Do not guess a missing goal or color.
 List only actions named in the command. If it names two actions, return exactly
@@ -211,7 +175,6 @@ def _request_plan(instruction: str, schema: dict = PLAN_SCHEMA) -> str:
 
 
 def _ollama_chat(messages: list[dict], schema: dict, token_limit: int) -> str:
-    base_url = os.environ.get("HAIC_PLANNER_URL", "http://127.0.0.1:11434")
     model = os.environ.get("HAIC_PLANNER_MODEL", "qwen3.5:4b")
     payload = {
         "model": model,
@@ -221,60 +184,7 @@ def _ollama_chat(messages: list[dict], schema: dict, token_limit: int) -> str:
         "think": False,
         "options": {"temperature": 0, "num_predict": token_limit},
     }
-    request = Request(
-        f"{base_url.rstrip('/')}/api/chat",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urlopen(request, timeout=30) as response:
-            return json.load(response)["message"]["content"]
-    except HTTPError as exc:
-        raise RuntimeError(f"Ollama rejected the request for {model!r} (HTTP {exc.code}).") from exc
-    except (URLError, TimeoutError) as exc:
-        raise RuntimeError(f"Ollama did not respond at {base_url}.") from exc
-    except (KeyError, TypeError, ValueError) as exc:
-        raise RuntimeError("Ollama returned an invalid chat response.") from exc
-
-
-def _competition_plan(instruction: str) -> list:
-    clauses = instruction[len(COMPETITION_PREFIX):].removesuffix(".").split(
-        COMPETITION_SEPARATOR
-    )
-    order, goal, color = [], None, None
-    for clause in clauses:
-        if coordinate_match := COMPETITION_GOAL.fullmatch(clause):
-            order.append(1)
-            goal = [float(value) for value in coordinate_match.groups()]
-        elif color_match := COMPETITION_COLOR.fullmatch(clause):
-            order.append(2)
-            color = color_match[1]
-        elif clause in ("3", "4", "5", "6"):
-            order.append(int(clause))
-        else:
-            raise ValueError(f"Invalid competition mission clause: {clause!r}. See custom/README.md.")
-
-    if sorted(order) != [1, 2, 3, 4, 5, 6]:
-        raise ValueError("The competition instruction must include missions 1–6 once each.")
-    if not all(math.isfinite(value) for value in goal):
-        raise ValueError("Mission 1 requires two finite world coordinates.")
-
-    expected = {"order": order, "goal": goal, "color": color}
-    for prompt in COMPETITION_PROMPTS:
-        messages = [
-            {"role": "system", "content": prompt},
-            {"role": "user", "content": instruction},
-        ]
-        content = _ollama_chat(messages, COMPETITION_SCHEMA, 128)
-        try:
-            result = json.loads(content)
-        except (TypeError, ValueError):
-            continue
-        if result == expected and all(type(mission) is int for mission in result["order"]):
-            params = {1: {"goal": result["goal"]}, 2: {"color": result["color"]}}
-            return [(mission, params[mission]) if mission in params else mission
-                    for mission in result["order"]]
-    raise ValueError("The model plan differs from the competition instruction. No missions started.")
+    return chat(payload, timeout=60, override=os.environ.get("HAIC_PLANNER_URL", ""))
 
 
 def _parse_steps(content: str, instruction: str) -> list[int | tuple[int, dict]]:
@@ -293,11 +203,6 @@ def _parse_steps(content: str, instruction: str) -> list[int | tuple[int, dict]]
         [float(value) for value in match.groups()] for match in WORLD_PAIR.finditer(instruction)
     ]
     instruction_words = set(re.findall(r"[a-z]+", instruction.lower()))
-    named_missions = {
-        int(number)
-        for match in MISSION_NUMBERS.finditer(instruction)
-        for number in re.findall(r"[1-6]", match[1])
-    }
     plan_steps = []
     for step in steps:
         if not isinstance(step, dict):
@@ -323,7 +228,7 @@ def _parse_steps(content: str, instruction: str) -> list[int | tuple[int, dict]]
                 raise ValueError("Mission 2 requires the cone color blue, green, or orange.")
             plan_steps.append((mission, {"color": color}))
         else:
-            if mission not in named_missions and ACTION_WORDS[mission].isdisjoint(instruction_words):
+            if ACTION_WORDS[mission].isdisjoint(instruction_words):
                 raise ValueError(f"Mission {mission} is not supported by the instruction.")
             plan_steps.append(mission)
     return plan_steps
@@ -343,6 +248,16 @@ def _order_clause(clause: str) -> tuple[str, ...]:
     infix = INFIX_ORDER.fullmatch(clause) if fronted is None else None
     if fronted:
         relation, mentioned_first, mentioned_second = fronted.groups()
+        # "After A, B before C" fixes all three positions. "After A, B after C"
+        # leaves A vs C open, so ask for separate sentences in that case.
+        nested = INFIX_ORDER.fullmatch(mentioned_second)
+        if nested:
+            middle, inner, last = nested.groups()
+            parts = (mentioned_first.strip(), middle.strip(), last.strip())
+            if all(_single_action(part) for part in parts):
+                if relation.lower() == inner.lower():
+                    raise ValueError("Use separate sentences to give the order of all three actions.")
+                return parts if relation.lower() == "after" else parts[::-1]
         first, second = (mentioned_second, mentioned_first) if relation.lower() == "before" else (
             mentioned_first, mentioned_second
         )
@@ -406,8 +321,8 @@ def plan(instruction: str) -> list:
         raise ValueError("Enter an English mission instruction.")
     if NON_MOVEMENT_REQUEST.search(instruction):
         raise ValueError("The instruction does not authorize the requested robot movement.")
-    if instruction.startswith(COMPETITION_PREFIX):
-        return _competition_plan(instruction)
+    if MISSION_NUMBERS.search(instruction):
+        raise ValueError("Describe actions in English without mission numbers.")
 
     # Bind clear time clauses before asking the model to interpret each action.
     clauses = []
@@ -429,6 +344,10 @@ def plan(instruction: str) -> list:
     if len(clauses) > 6:
         raise ValueError("A plan can contain at most six mission steps.")
     for clause in clauses:
+        if ACTION_CUES[2].search(clause) and _single_action(clause) == 2:
+            colors = set(re.findall(r"\b(?:blue|green|orange)\b", clause.lower()))
+            if len(colors) != 1:
+                raise ValueError("Specify one cone color per action.")
         if ACTION_CUES[1].search(clause) and any(
             WORLD_PAIR.fullmatch(match.group()) is None
             for match in PARENTHESIZED_NUMBER.finditer(clause)

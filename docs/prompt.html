@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Where Am I  /  대회 프롬프트</title>
+<style>
+*{box-sizing:border-box}body{background:#f4f5f0;color:#152d29;font:16px/1.6 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo",sans-serif;margin:0}main{margin:4vh auto;max-width:970px;padding:24px}header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #aebdb4;padding:0 0 13px;color:#45615b;font-weight:600;font-size:14px}h1{font-size:clamp(27px,4vw,40px);margin:24px 0 6px;letter-spacing:-.04em}p{margin:4px 0 16px}form{margin-top:26px;display:grid;grid-template-columns:1fr 1.12fr;gap:36px}label,.small{font-size:14px;color:#48615c;display:block;font-weight:600}input,button,select,textarea{font:inherit;color:inherit;background:white;border:1px solid #bdcbc4;border-radius:6px;padding:8px;width:100%}input,select{margin:4px 0 14px;color:#152d29;font-weight:500}.row{display:grid;grid-template-columns:1fr 1fr;gap:14px}button{cursor:pointer;font-weight:600;color:#175245}button:disabled{opacity:.4;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid #dd9836}button:not(:disabled):hover{background:#ecf4eb;color:#114e40}ol{padding:0;margin:6px 0 20px;list-style-position:inside}li{border-top:1px solid #d2dcd5;display:flex;align-items:center;gap:8px;padding:6px 0}li span{flex:1}li b{font:14px ui-monospace,monospace;color:#607a70;margin-right:4px}li button{width:38px;padding:3px}section.output{background:#fff;padding:24px;align-self:start;border:1px solid #d5ded7;border-radius:10px}textarea{font:19px/1.65 Georgia,serif;resize:vertical;border:0;padding:14px 0;height:310px}#copy{background:#175245;color:white}#msg{font-size:14px;min-height:44px;margin:10px 0 0}#demo{font-size:14px;width:auto;padding:5px 12px}.note{font-size:14px;color:#4b635c;margin-top:24px}#state{font-weight:600;color:#8a4318;font-size:14px}footer{border-top:1px solid #aebdb4;font-size:14px;padding-top:14px;color:#4b635c} @media(max-width:680px){main{margin:0 auto;padding:18px}form{grid-template-columns:1fr;gap:6px}textarea{height:300px}header{font-size:13px}}
+</style>
+<main>
+<header><span>WHERE AM I　/　14조</span><span>12월 18일　23:59 마감</span></header>
+<h1>대회용 영어 지시문</h1>
+<p>20시에 공개되는 월드 좌표와 목표색을 넣고 수행 순서를 정하세요. 번호 없이 영어 한 문단으로 작성됩니다.</p>
+<button type="button" id="demo">연습값으로 보기</button> <button type="button" id="clear">공개값 새로 입력</button>
+<form onsubmit="return false">
+<section>
+<div class="row"><label>목표 x<input id="x" inputmode="decimal" maxlength="32" placeholder="공개값"></label><label>목표 y<input id="y" inputmode="decimal" maxlength="32" placeholder="공개값"></label></div>
+<div class="row"><label>목표 고깔<select id="color"><option value="">색상 선택</option><option value="green">초록</option><option value="blue">파랑</option><option value="orange">주황</option></select></label><label>방 탐색 순서<select id="rooms"><option value="">지정하지 않음</option></select></label></div>
+<div class="small">수행 순서</div><ol id="list"></ol>
+</section>
+<section class="output"><div id="state">공개값 입력 전</div><textarea aria-label="영문 지시문" id="text" readonly placeholder="좌표와 색상을 모두 고르면 여기에 한 문단으로 표시됩니다."></textarea><button id="copy" type="button" disabled>영어 문단 복사</button><p id="msg" role="status"></p></section>
+</form>
+<footer>연습값은 복사할 수 없습니다. 새로 입력할 때는 좌표 두 개와 색상을 모두 확인하세요. 방 탐색은 방문 순서만 지정합니다. 방의 실제 용도, 고깔 배치, 낭떠러지 간격, 공과 연필의 위치는 적지 마세요. 이 도구는 문장만 만들며 로봇을 실행하거나 제출하지 않습니다.</footer>
+</main>
+<script>
+const el=id=>document.getElementById(id), order=[1,2,3,4,5,6], labels=['','좌표로 이동','고깔 앞에 정지','낭떠러지 통과','방 확인 후 교실로 배달','로봇팔로 연필 넣기','축구공 넣기'];
+const roomNames={north:'북',middle:'중',south:'남'};
+for(const a of Object.keys(roomNames))for(const b of Object.keys(roomNames))for(const c of Object.keys(roomNames)){
+ const r=[a,b,c];if(new Set(r).size===3)el('rooms').add(new Option(r.map(v=>roomNames[v]).join(' → '),r.join(',')));
+}
+function decimal(v){
+ const s=v.trim();if(s.length>32||!/^[-+]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(s))return '';
+ const t=s.replace(/^[-+]/,''), [a,b]=t.split('.');return (s[0]==='-'?'-':'')+(a.replace(/^0+(?=\d)/,'')||'0')+(b?'.'+b:'');
+}
+function make(x,y,c,r,o){
+ if(!x||!y||!['green','blue','orange'].includes(c))return '';
+ const d=r.length?'Inspect the rooms in this order, '+r[0]+', '+r[1]+', and '+r[2]+', and deliver the pencil to the classroom.':'Identify the rooms and deliver the pencil to the classroom.';
+ const a=['','Walk to the point ('+x+', '+y+').','Stop in front of the '+c+' cone.','Cross the cliff course.',d,'Use the Panda arm to place the wooden pencil into its holder.','Kick the soccer ball into the goal.'];
+ return o.map(i=>a[i]).join(' ');
+}
+let demo=false;
+function update(){
+ const c=el('color').value,r=el('rooms').value;
+ el('text').value=make(decimal(el('x').value),decimal(el('y').value),c,r?r.split(','):[],order);
+ el('state').textContent=demo?'연습용 예시 · 복사 잠김':el('text').value?'영어 지시문 · 좌표와 색상 확인':'공개값 입력 전';
+ el('copy').disabled=demo||!el('text').value;el('msg').textContent='';
+}
+function draw(){
+ const ol=el('list');ol.replaceChildren();order.forEach((n,i)=>{
+ const li=document.createElement('li'),b=document.createElement('b'),label=document.createElement('span');b.textContent=String(i+1).padStart(2,'0');label.textContent=labels[n];li.append(b,label);
+ for(const j of [-1,1]){const bt=document.createElement('button');bt.type='button';bt.textContent=j<0?'↑':'↓';bt.setAttribute('aria-label',labels[n]+(j<0?' 위로':' 아래로'));bt.disabled=i+j<0||i+j>=6;bt.onclick=()=>{[order[i],order[i+j]]=[order[i+j],order[i]];draw();};li.append(bt)}ol.append(li)
+ });update();
+}
+const changed=new Set();
+for(const id of ['x','y','color','rooms'])el(id).oninput=()=>{if(demo){changed.add(id);if(['x','y','color'].every(k=>changed.has(k)))demo=false}update()};
+el('demo').onclick=()=>{demo=true;changed.clear();el('x').value='15.5';el('y').value='18.0';el('color').value='green';el('rooms').value='';order.splice(0,6,1,2,3,4,5,6);draw()};
+el('clear').onclick=()=>{demo=false;changed.clear();for(const k of ['x','y','color','rooms'])el(k).value='';order.splice(0,6,1,2,3,4,5,6);draw()};
+el('copy').onclick=async()=>{const t=el('text');if(demo||!t.value)return;t.select();try{await navigator.clipboard.writeText(t.value);el('msg').textContent='복사했어요. 공개값을 한 번 더 확인하세요.'}catch{el('msg').textContent='선택된 문단을 Ctrl+C 또는 ⌘C로 복사하세요.'}};
+draw();
+</script></html>

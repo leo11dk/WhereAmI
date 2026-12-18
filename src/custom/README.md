@@ -75,15 +75,12 @@ python src/custom/practice/checks/run_checks.py
 최초 시작 위치 가정, 리스폰과 SLAM 세션 제한, 문 관측 보정 및 TF 지연 처리 조건은
 상세 안내를 따른다. 구조 정리는 해당 알고리즘이나 대회 정책 학습 요구를 변경하지 않는다.
 
-## Mission 1 and 2 preflight
+## Planner
 
-Use the TA starter's default scenario. From `src/`, start `python main.py --llm-web`.
-For a two-mission check, enter: “Walk to (15.5, 18.0), then find the green cone and stop in front of it.”
+Write one English paragraph in the order you want the robot to act. Use the announced waypoint and cone color. Do not write mission numbers.
 
-The planner sends the coordinate to Mission 1 and the color to Mission 2. G1 continues from its
-current pose between the two steps. For the final prompt, describe the actions in a prose
-paragraph without mission numbers. Supply only the authorized waypoint and target cone color.
+> Walk to the point (15.5, 18.0). Stop in front of the blue cone. Cross the cliff course. Identify the rooms and deliver the pencil to the classroom. Use the Panda arm to place the wooden pencil into its holder. Kick the soccer ball into the goal.
 
-`HAIC_PLANNER_URL` defaults to `http://127.0.0.1:11434` and `HAIC_PLANNER_MODEL`
-defaults to `qwen3.5:4b`, the model observed on the team notebook. Set both variables
-to match the team's Ollama service if it uses a different address or model.
+Edit the example with [the offline prompt form](../../docs/prompt.html). The planner returns an ordered list. Mission 1 takes world coordinates, Mission 2 takes one color, and Mission 4 can take a room visit order. Room identification and delivery run together.
+
+From `src/`, run `python main.py --llm-web`. The planner uses the team's `gpu-team14` SSH profile and the pinned server host key to reach Ollama on port 11446. The default model is `qwen3.5:4b`. The service and local model must already be available. Set `HAIC_PLANNER_URL` only for an existing loopback forward.
