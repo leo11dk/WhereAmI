@@ -133,8 +133,8 @@ class NavigationClient:
                 callback_group=node._api_group,
             )
         for name, default in {
-            'ready_timeout_sec': 45.0,
-            'mission_timeout_sec': 300.0,
+            'ready_timeout_sec': 112.5,
+            'mission_timeout_sec': 750.0,
             'status_stale_wall_sec': 3.0,
             'localization_stale_sim_sec': 1.5,
             'localization_recovery_timeout_sec': 2.0,

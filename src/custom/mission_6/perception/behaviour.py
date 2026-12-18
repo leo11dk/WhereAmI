@@ -79,7 +79,7 @@ class VisualBehaviour:
    r=e.root.copy();t=float(e.clock)
   rotation=Rotation.from_quat(r['q']);yaw=rotation.as_euler('xyz')[2]
   return t,r,yaw
- def wait_root(self,timeout=120):
+ def wait_root(self,timeout=300):
   end=time.monotonic()+timeout
   while time.monotonic()<end:
    try:
@@ -132,7 +132,7 @@ class VisualBehaviour:
     break
    self.node.cmd_vel(.15,0.,np.clip(1.5*wrap(yaw-heading),-.25,.25));self.wait()
   self.node.stop();return travel
- def survey(self,timeout_sim=55,*,after_goal=None):
+ def survey(self,timeout_sim=137.5,*,after_goal=None):
   try:
    return self._survey(timeout_sim, turn_direction=1., after_goal=after_goal)
   except (ObservationTimeout, ApproachBlocked):
@@ -258,7 +258,7 @@ class VisualBehaviour:
   return False
 
  def _survey(self,timeout_sim,*,turn_direction,after_goal):
-  start,r,yaw=self.wait_root();self.emit('visual_search_ball_and_goal');end=time.monotonic()+300
+  start,r,yaw=self.wait_root();self.emit('visual_search_ball_and_goal');end=time.monotonic()+750
   first_heading = yaw
   viewpoints = (0., -.28, .28, -.55, .55)
   while time.monotonic()<end:
@@ -300,9 +300,9 @@ class VisualBehaviour:
    return observed_at
   return None
 
- def ensure_ball(self,after=-1,maximum_age=1.0,timeout_sim=80,*,retreat_m=None,face_retreat_ball=False):
+ def ensure_ball(self,after=-1,maximum_age=1.0,timeout_sim=200,*,retreat_m=None,face_retreat_ball=False):
   """Back out of the near blind zone, then acquire a real post-action image."""
-  start,root,yaw=self.wait_root();end=time.monotonic()+600;side=None
+  start,root,yaw=self.wait_root();end=time.monotonic()+1500;side=None
   seed=self.status.get('recovery_seed') or {}
   last=self.status.get('ball_position') or seed.get('ball');goal=self.status.get('goal')
   if goal is None and seed.get('goal') is not None:goal=dict(center=seed['goal'])
@@ -375,8 +375,8 @@ class VisualBehaviour:
    else:self.node.cmd_vel(0.,0.,np.clip(1.5*err,-.25,.25))
    self.wait()
   self.node.stop();raise ObservationTimeout('Camera reacquisition wall timeout')
- def move_to(self,point,tolerance=.10,max_sim=45.):
-  start,_,_=self.root();end=time.monotonic()+300
+ def move_to(self,point,tolerance=.10,max_sim=112.5):
+  start,_,_=self.root();end=time.monotonic()+750
   try:
    while time.monotonic()<end:
     t,r,yaw=self.root();delta=np.asarray(point)-r['p'][:2];distance=np.linalg.norm(delta)
@@ -480,5 +480,5 @@ class VisualBehaviour:
   self.survey();goal,staging=self.goal_geometry()
   self.node._sensor_behaviour=self
   return self.node.score_goal(goal_xy=goal,pre_shot_xy=staging,front_m=.24,left_m=-.1,
-   heading_bias_deg=-.7678966783,position_tolerance_m=.02,max_touches=max_touches,max_seconds=4500.,
+   heading_bias_deg=-.7678966783,position_tolerance_m=.02,max_touches=max_touches,max_seconds=11250.,
    progress=self.progress,shoot_when=self.keeper_opening)

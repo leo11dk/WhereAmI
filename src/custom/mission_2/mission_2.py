@@ -116,7 +116,7 @@ class Mission2(Mission):
         with self._camera_lock:
             self._camera[channel].append(message)
 
-    def _observe(self, color, after_stamp, session, timeout=6.0):
+    def _observe(self, color, after_stamp, session, timeout=15.0):
         start = monotonic()
         deadline = start + 3 * timeout
         counts = Counter()
@@ -296,7 +296,7 @@ class Mission2(Mission):
             if remaining <= 0:
                 raise RuntimeError("turn deadline exceeded")
             result = self.navigation.go_to(
-                *xy, yaw=direction, timeout=min(remaining, 32.0), observation_session=session,
+                *xy, yaw=direction, timeout=min(remaining, 80.0), observation_session=session,
             )
             if (result.epoch, result.map_id) != session:
                 raise RuntimeError("turn session changed")
@@ -319,11 +319,11 @@ class Mission2(Mission):
             xy = current
 
     def _enter_room(self, door):
-        pose = self._entry_pose(timeout=45.0)
+        pose = self._entry_pose(timeout=112.5)
         self._route_epoch = pose.epoch
         session = (pose.epoch, pose.map_id)
         center = (door.x, door.y + 1.20)
-        deadline = monotonic() + 300.0
+        deadline = monotonic() + 750.0
         source = start_region(pose.x, pose.y)
         self.log(f"[mission 2] start {source} {pose}")
 
@@ -478,7 +478,7 @@ class Mission2(Mission):
         self.log(f"[mission 2] cone ({x:.2f}, {y:.2f}); center {goal}; aim {aim}")
         start = monotonic()
         arrival = self.navigation.go_to(
-            *aim, yaw=None, timeout=110.0, observation_session=session,
+            *aim, yaw=None, timeout=275.0, observation_session=session,
         )
         self.log(f"[mission 2] cone approach {monotonic() - start:.2f}s")
         if (arrival.epoch, arrival.map_id) != session:
@@ -496,7 +496,7 @@ class Mission2(Mission):
                 frames.clear()
 
         # The public reset and the new odometry epoch can arrive in either order.
-        deadline = monotonic() + 45.0
+        deadline = monotonic() + 112.5
         while self.context.ok() and monotonic() < deadline:
             count = self.navigation._respawn_count()
             if count - initial_count > 2:

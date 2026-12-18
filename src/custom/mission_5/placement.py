@@ -101,7 +101,7 @@ def place(node, sensors, pub, msg, end, box, mask, grasp):
     stable = opened = 0
     last = -1
     node.log(f"[place] cup={cup.round(3)} ends={ends.round(3)}")
-    for i in range(240):
+    for i in range(600):
         tick = time.monotonic()
         if tick >= end:
             break

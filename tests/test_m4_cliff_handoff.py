@@ -38,7 +38,7 @@ class Handoff(unittest.TestCase):
             self.assertEqual(last.kwargs['yaw'],math.pi)
             for call in (first,last):
                 self.assertEqual(call.kwargs['observation_session'],(7,'one'))
-                self.assertLessEqual(call.kwargs['timeout'],120.)
+                self.assertLessEqual(call.kwargs['timeout'],300.)
 
     def test_unchanged_direct(self):
         for p in (pose(16,11), pose(15.5,24), pose(18.95,17.5),pose(10,6)):
@@ -63,7 +63,7 @@ class Handoff(unittest.TestCase):
 
     def test_over_budget(self):
         nav=nav_at(pose(),pose(15.5,20.125))
-        with patch.object(m.time,'monotonic',side_effect=[0.,0.,1.,121.]):
+        with patch.object(m.time,'monotonic',side_effect=[0.,0.,1.,301.]):
             with self.assertRaises(TimeoutError):
                 m.approach_entrance(nav,door,context)
         self.assertEqual(nav.go_to.call_count,1)

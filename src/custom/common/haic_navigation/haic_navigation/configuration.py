@@ -29,9 +29,9 @@ NAVIGATION_DEFAULTS = dict(
     max_pose_age_sec=0.5,
     input_timeout_sec=1.0,
     max_wall_age_sec=3.0,
-    goal_timeout_sec=180.0,
-    stall_timeout_sec=15.0,
-    obstacle_timeout_sec=10.0,
+    goal_timeout_sec=450.0,
+    stall_timeout_sec=37.5,
+    obstacle_timeout_sec=25.0,
     cloud_point_budget=200000,
     min_scan_hits=20,
 )

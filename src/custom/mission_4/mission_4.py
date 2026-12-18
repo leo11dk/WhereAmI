@@ -122,7 +122,7 @@ class RoomVLM:
         url = os.getenv("HAIC_M4_VLM_URL") or os.getenv("HAIC_PLANNER_URL", "")
         for attempt in range(2):
             try:
-                return parse_room_labels(chat(payload, timeout=120, override=url))
+                return parse_room_labels(chat(payload, timeout=300, override=url))
             except ValueError:
                 # Retry malformed JSON only. Do not multiply long transport timeouts.
                 if attempt:
@@ -148,7 +148,7 @@ class Mission4(Mission):
             if self._collecting:
                 self._frames.append(message)
 
-    def _position(self, session=None, timeout=10.0):
+    def _position(self, session=None, timeout=25.0):
         deadline = monotonic() + timeout
         last_reason = "ROS context stopped"
         while self.context.ok() and monotonic() < deadline:
@@ -198,10 +198,10 @@ class Mission4(Mission):
             distance = float(np.hypot(waypoint.xy[0] - current.x,
                                       waypoint.xy[1] - current.y))
             # Long corridor legs need time for the robot's slow, stop-confirmed gait.
-            goal_timeout = min(180.0, max(100.0, 45.0 + distance / 0.11))
+            goal_timeout = 2.5 * min(180.0, max(100.0, 45.0 + distance / 0.11))
             # Only the final camera stop has to settle both heading and position.
             if not inside and index == len(route) - 1:
-                goal_timeout = 400.0
+                goal_timeout = 1000.0
             result = self.navigation.go_to(
                 *waypoint.xy,
                 yaw=0.0 if index == len(route) - 1 else None,
@@ -227,7 +227,7 @@ class Mission4(Mission):
 
     def _fresh_frame(self, region, session):
         after = self.get_clock().now().nanoseconds + CAMERA_SETTLE_NS
-        deadline = monotonic() + 8.0
+        deadline = monotonic() + 20.0
         while self.context.ok() and monotonic() < deadline:
             now = self.get_clock().now().nanoseconds
             with self._frame_lock:
@@ -253,7 +253,7 @@ class Mission4(Mission):
             vlm = RoomVLM()
             self.begin_mission(4, timeout=20.0)
             self.navigation.clear_room_semantics()
-            initial = self._position(timeout=45.0)
+            initial = self._position(timeout=112.5)
             session = (initial.epoch, initial.map_id)
             requested = self.params.get("room_order")
             if requested is None:

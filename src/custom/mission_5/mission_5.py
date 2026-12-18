@@ -25,7 +25,7 @@ from custom.mission_5.placement import place
 from custom.mission_5.transport import Dome
 from mission_api import Mission, MissionResult, run_standalone
 
-MOTION_SECONDS = 120.0
+MOTION_SECONDS = 300.0
 ACTION_PERIOD = 0.1
 
 
@@ -79,7 +79,7 @@ class Mission5(Mission):
         with GpuPolicy() as policy:
             # As in the evaluated client, discard the first inference (JAX warm-up).
             preview = sensors.observation(time.monotonic() + 5.0)
-            policy.infer(preview, time.monotonic() + 120.0)
+            policy.infer(preview, time.monotonic() + 300.0)
             ready_by = time.monotonic() + 5.0
             while not commands.get_subscription_count():
                 if time.monotonic() >= ready_by:
@@ -132,7 +132,7 @@ class Mission5(Mission):
                         )
                         return
                     started = time.monotonic()
-                    actions = policy.infer(obs, min(end, started + 15.0))
+                    actions = policy.infer(obs, min(end, started + 37.5))
                     inference_ms = 1000 * (time.monotonic() - started)
                     predictions += 1
                 except TimeoutError:

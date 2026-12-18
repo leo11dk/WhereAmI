@@ -26,17 +26,17 @@ class ViewTimeout(unittest.TestCase):
     def run_view(self, **kw):
         self.robot._move_to_view(m.ROOM_ORDER[0], session=('e', 'map'), **kw)
 
-    def test_exit_unchanged_then_long_view(self):
+    def test_exit_then_long_view(self):
         self.run_view(inside=False)
         calls = self.move.call_args_list
-        self.assertEqual([c.kwargs['timeout'] for c in calls], [100.,100.,400.])
+        self.assertEqual([c.kwargs['timeout'] for c in calls], [250.,250.,1000.])
         self.assertEqual([c.kwargs['yaw'] for c in calls], [None,None,0.])
         self.assertEqual(calls[-1].args,(17.,17.5))
 
-    def test_no_extended_limit_inside_classroom(self):
+    def test_no_camera_limit_inside_classroom(self):
         self.run_view(inside=True)
         for c in self.move.call_args_list:
-            self.assertLessEqual(c.kwargs['timeout'], 180.)
+            self.assertTrue(250. <= c.kwargs['timeout'] <= 450.)
 
     def test_no_retry_when_session_changes(self):
         self.move.return_value = NS(succeeded=True, epoch='changed', map_id='map')

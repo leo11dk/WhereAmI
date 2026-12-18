@@ -194,7 +194,7 @@ class TurnRecoveryTests(unittest.TestCase):
             self.assertEqual(self.calls[1][:2],(15.55,22.22))
             for _,_,k in self.calls:
                 self.assertEqual(k['observation_session'],self.session)
-                self.assertLessEqual(k['timeout'],32.)
+                self.assertLessEqual(k['timeout'],55.)
 
     def test_never_retry_an_unsafe_or_uncalibrated_turn(self):
         for key,value in [('map_id','changed'),('epoch','two:0'),('x',16.01),('y',20.1)]:

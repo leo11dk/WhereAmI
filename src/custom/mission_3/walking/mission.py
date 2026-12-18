@@ -221,7 +221,7 @@ class LidarCourse:
         if abs(delta) >= .025:
             self.mission.log(f"[mission 3 map] corrected north position {delta:+.3f} m from end walls")
 
-    def wait_pose(self, seconds=3.):
+    def wait_pose(self, seconds=7.5):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline and self.mission.context.ok():
             reading = self._reading()
@@ -233,7 +233,7 @@ class LidarCourse:
 
     def turn(self, yaw):
         start = self.wait_pose()
-        deadline = time.monotonic() + 54.
+        deadline = time.monotonic() + 135.
         settled = None
         try:
             while self.mission.context.ok() and time.monotonic() < deadline:
@@ -270,7 +270,7 @@ class LidarCourse:
                 raise RuntimeError("walk_started_past_waypoint")
             return
         travel_time = 20. + 5. * original
-        deadline = time.monotonic() + 3. * travel_time
+        deadline = time.monotonic() + 7.5 * travel_time
         peak = 0.
         settled = None
         blocked_at = None
@@ -388,8 +388,8 @@ class LidarCourse:
 
 def approach_entrance(navigation, entrance, context):
     """Allow a side-on approach to settle away from the outer wall."""
-    deadline = time.monotonic() + 120.
-    ready_by = time.monotonic() + 45.
+    deadline = time.monotonic() + 300.
+    ready_by = time.monotonic() + 112.5
     pose = navigation.get_position()
     while not pose.valid:
         if not context.ok() or time.monotonic() >= ready_by:
