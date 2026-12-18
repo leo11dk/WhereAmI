@@ -315,23 +315,33 @@ class Mission2(Mission):
             self.log(f"[mission 2] {stage} -> {(end.x, end.y, end.yaw)}")
             return end
 
-        def face_forward(pose, anchor, region, radius):
+        def align_in_place(pose, anchor, region, radius, direction=SEARCH_HEADINGS[0]):
             # Re-anchor each partial turn at the measured position. Chasing the
             # original pivot during a half-turn can lead to repeated U-turns.
             for _ in range(6):
-                gap = remainder(SEARCH_HEADINGS[0] - pose.yaw, 2 * pi)
+                gap = remainder(direction - pose.yaw, 2 * pi)
                 if abs(gap) <= 0.12:
                     return pose
                 yaw = remainder(pose.yaw + max(-0.66, min(0.66, gap)), 2 * pi)
                 pose = leg("align", (pose.x, pose.y), yaw, region)
                 if dist((pose.x, pose.y), anchor) > radius:
                     raise RuntimeError("pivot drifted out of alignment area")
-            if abs(remainder(SEARCH_HEADINGS[0] - pose.yaw, 2 * pi)) > 0.12:
+            if abs(remainder(direction - pose.yaw, 2 * pi)) > 0.12:
                 raise RuntimeError("alignment heading unconfirmed")
             return pose
 
         # Keep the published exits, then use the measured corridor pose.
         if source != Region.CONE_ROOM.value:
+            if source == Region.SOCCER_FIELD.value:
+                gate = get_entrance(Region.SOCCER_FIELD)
+                if (0.60 <= gate.x - pose.x <= 1.25
+                        and abs(pose.y - gate.y) < 0.45 and cos(pose.yaw) < -0.5):
+                    # Leave space for the half turn; the swing can carry the feet toward a jamb.
+                    anchor = (gate.x - 1.65, gate.y)
+                    pose = leg("field_turn_area", anchor, None, source)
+                    if dist((pose.x, pose.y), anchor) > 0.30:
+                        raise RuntimeError("field turn area not reached")
+                    pose = align_in_place(pose, anchor, source, 0.50, 0.0)
             crossed = False
             for w in plan_landmark_route((pose.x, pose.y), door.id, inside_goal=center):
                 if w.stage in ("exit_room_approach", "exit_to_corridor", "corridor_departure"):
@@ -361,7 +371,7 @@ class Mission2(Mission):
                 stage = (door.x, door.y - 1.90)
                 if d > 3.5 and cos(pose.yaw - SEARCH_HEADINGS[0]) < -0.5:
                     pose = leg("stage", stage, None, Region.CORRIDOR.value)
-                    pose = face_forward(pose, stage, Region.CORRIDOR.value, 0.35)
+                    pose = align_in_place(pose, stage, Region.CORRIDOR.value, 0.35)
                 else:
                     pose = leg("stage", stage, SEARCH_HEADINGS[0], Region.CORRIDOR.value)
                 target = aligned_entry(pose, door)
@@ -376,12 +386,26 @@ class Mission2(Mission):
                 reached = leg("return_to_view", center, None, Region.CONE_ROOM.value)
                 if dist((reached.x, reached.y), center) > 0.30:
                     raise RuntimeError("return to observation area unconfirmed")
-                face_forward(reached, center, Region.CONE_ROOM.value, 0.50)
+                align_in_place(reached, center, Region.CONE_ROOM.value, 0.50)
                 return center, session
         end = leg("room", viewpoint, SEARCH_HEADINGS[0], Region.CONE_ROOM.value)
         if region_at(end.x, end.y) != Region.CONE_ROOM.value:
             raise RuntimeError("cone room not confirmed")
         return viewpoint, session
+
+    def _pivot(self, turn, viewpoint, session, direction):
+        if (region_at(turn.x, turn.y) != Region.CONE_ROOM.value
+                or dist((turn.x, turn.y), viewpoint) > 0.55):
+            raise RuntimeError("camera turn outside observation area")
+        pivot = (turn.x, turn.y)
+        view = self.navigation.go_to(
+            *pivot, yaw=direction, timeout=65.0,
+            observation_session=session,
+        )
+        if not view.succeeded:
+            raise RuntimeError(f"cone room observation point: {view.reason}")
+        if (view.epoch, view.map_id) != session:
+            raise RuntimeError("localization changed between cone views")
 
     def _find_and_approach(self, color):
         entrance = get_entrance(Region.CONE_ROOM)
@@ -397,18 +421,13 @@ class Mission2(Mission):
                 headings = (SEARCH_HEADINGS[0], heading) if index == 2 else (heading,)
                 for direction in headings:
                     turn = self._entry_pose(session)
-                    if (region_at(turn.x, turn.y) != Region.CONE_ROOM.value
-                            or dist((turn.x, turn.y), viewpoint) > 0.55):
-                        raise RuntimeError("camera turn outside observation area")
-                    pivot = (turn.x, turn.y)
-                    view = self.navigation.go_to(
-                        *pivot, yaw=direction, timeout=65.0,
-                        observation_session=session,
-                    )
-                    if not view.succeeded:
-                        raise RuntimeError(f"cone room observation point: {view.reason}")
-                    if (view.epoch, view.map_id) != session:
-                        raise RuntimeError("localization changed between cone views")
+                    gap = remainder(direction - turn.yaw, 2 * pi)
+                    # If the last turn overshot, avoid chasing the old pivot
+                    # as the gait drifts past the position tolerance.
+                    if abs(gap) > 0.56:
+                        self._pivot(turn, viewpoint, session, turn.yaw + gap / 2)
+                        turn = self._entry_pose(session)
+                    self._pivot(turn, viewpoint, session, direction)
                 self.log(f"[mission 2] camera turn {index} {monotonic() - start:.2f}s")
             xy = self._observe(color, self.get_clock().now().nanoseconds, session)
             if xy is not None:

@@ -53,3 +53,19 @@ class ReturnToView(TestCase):
         for fault in ("map", "short", "drift", "stuck"):
             with self.subTest(fault=fault), self.assertRaises(RuntimeError):
                 self.enter(15.5, 23.85, -pi / 2, fault)
+
+    def test_soccer_exit_turns_inside_before_the_door(self):
+        calls = self.enter(12.28, 9.04, -3.072)
+        self.assertEqual(calls[0], (11.35, 9.1, None))
+        crossing = next(i for i, (x, _, _) in enumerate(calls) if x >= 13.)
+        self.assertTrue(all(x < 12.5 for x, _, _ in calls[:crossing]))
+        self.assertLessEqual(abs(calls[crossing - 2][2]), .12)
+        self.assertAlmostEqual(calls[crossing][1], 9.1)
+
+    def test_safe_soccer_heading_keeps_the_original_route(self):
+        self.assertEqual(self.enter(12.28, 9.04, 0.)[0], (12.15, 9.1, None))
+
+    def test_field_turn_requires_confirmed_pose_and_map(self):
+        for fault in ("map", "short", "drift", "stuck"):
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                self.enter(12.28, 9.04, -3.072, fault)
