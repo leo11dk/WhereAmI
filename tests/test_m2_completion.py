@@ -114,3 +114,108 @@ class CompletionTests(unittest.TestCase):
             lambda **kw: None if self.h.clock.t < 4.9 else (15.8,22.2,1.57)))
         self.assertTrue(r.succeeded)
         self.assertGreater(self.h.clock.t,5.1)
+
+    def test_stalled_arrival_states_time_out_before_full_route_deadline(self):
+        for reason in ('ALIGNING_AT_GOAL','BRAKING_AT_PIVOT','SETTLING_AT_GOAL'):
+            result = self.drive(dict(state='ACTIVE',reason=reason),.0)
+            self.assertIn('arrival stalled',result.reason)
+            self.assertTrue(24 <= self.h.clock.t < 26.)
+        ordinary = self.drive(dict(state='ACTIVE',reason='FOLLOWING_PATH'),.0)
+        self.assertGreaterEqual(self.h.clock.t,30.)
+        self.assertNotIn('arrival stalled',ordinary.reason)
+
+    def test_active_message_resets_stop_confirmation(self):
+        self.server(.29)
+        def interrupt(c):
+            tick = c._wait_tick
+            def delayed():
+                tick()
+                if 4.01 < self.h.clock.t < 4.99:
+                    c.states['navigation']['state'] = 'ACTIVE'
+            c._wait_tick = delayed
+        r = self.drive(self.packet,.29,before=interrupt)
+        self.assertTrue(r.succeeded)
+        self.assertGreaterEqual(self.h.clock.t,5.3-1e-8)
+
+    def test_tiny_distance_roundoff_at_exact_boundary(self):
+        for d in (.25,.50):
+            for deg in range(0,360,15):
+                dx,dy=d*math.cos(math.radians(deg)),d*math.sin(math.radians(deg))
+                self.server(dx,dy)
+                self.assertTrue(self.drive(self.packet,dx,dy).succeeded)
+
+    def test_unstable_speed_resets_controller_stop_gate(self):
+        for offset in (.0,.4):
+            t = transitions.TransitionTests()
+            t.setUp()
+            t.accept()
+            n = t.node
+            n.last_pose = np.array([15.5,22.2,1.1])
+            n._settle_at_goal(0.,0.)
+            n.last_pose = np.array([15.5+offset,22.2,1.57])
+            speed = n.inputs['odom'][0].twist.twist.linear
+            for i in range(1,601):
+                speed.x = .031 if i%5==0 else .0
+                n._settle_at_goal(offset,i*.05)
+            self.assertFalse(any(k=='done' for k,v in t.events))
+            speed.x = 0.
+            for i in range(1,41):
+                n._settle_at_goal(offset,30+i*.05)
+            self.assertIn(('done',('SUCCEEDED','POSITION_AND_STOP_CONFIRMED')),t.events)
+
+
+class TurnRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.calls=[]
+        self.session=('one:0','map')
+        self.m=transitions.mission
+        self.robot=object.__new__(self.m.Mission2)
+        self.pose=NS(valid=True,epoch=self.session[0],map_id='map',x=15.55,y=22.22,yaw=1.57)
+        self.robot.log=lambda msg: None
+        self.robot.navigation=NS(get_position=lambda:self.pose, go_to=self.go)
+        self.failure='arrival stalled: SETTLING_AT_GOAL'
+        self.persistent=False
+
+    def go(self,x,y,**kw):
+        self.calls.append((x,y,kw))
+        ok=len(self.calls)>1 and not self.persistent
+        return NS(succeeded=ok,epoch=self.session[0],map_id='map',
+                  state='SUCCEEDED' if ok else 'TIMED_OUT',reason='' if ok else self.failure)
+
+    def turn(self):
+        return self.robot._turn_at((15.5,22.2),1.57,self.m.Region.CONE_ROOM.value,
+            (15.5,22.2),.50,self.session,self.m.monotonic()+55.)
+
+    def test_stall_and_delayed_stop_use_measured_origin_once(self):
+        for self.failure in ('arrival stalled: ALIGNING_AT_GOAL','settled pose not confirmed: late'):
+            self.calls.clear()
+            self.assertIs(self.turn(),self.pose)
+            self.assertEqual(len(self.calls),2)
+            self.assertEqual(self.calls[1][:2],(15.55,22.22))
+            for _,_,k in self.calls:
+                self.assertEqual(k['observation_session'],self.session)
+                self.assertLessEqual(k['timeout'],32.)
+
+    def test_never_retry_an_unsafe_or_uncalibrated_turn(self):
+        for key,value in [('map_id','changed'),('epoch','two:0'),('x',16.01),('y',20.1)]:
+            self.calls.clear()
+            with patch.object(self.pose,key,value),self.assertRaises(RuntimeError):
+                self.turn()
+            self.assertEqual(len(self.calls),1)
+        self.calls.clear()
+        self.failure='navigation FAILED: OBSTACLE_DID_NOT_CLEAR'
+        with self.assertRaises(RuntimeError):
+            self.turn()
+        self.assertEqual(len(self.calls),1)
+
+    def test_persistent_stall_is_not_success(self):
+        self.persistent=True
+        with self.assertRaisesRegex(RuntimeError,'arrival stalled'):
+            self.turn()
+        self.assertEqual(len(self.calls),2)
+
+    def test_camera_pan_cannot_finish_outside_the_view_area(self):
+        self.calls.append(None)
+        self.pose.x=16.06
+        with self.assertRaisesRegex(RuntimeError,'alignment area'):
+            self.robot._pivot(NS(x=15.9,y=22.2), (15.5,22.2), self.session,1.57)

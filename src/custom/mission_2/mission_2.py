@@ -289,6 +289,31 @@ class Mission2(Mission):
                 raise RuntimeError("entry pose unavailable")
             sleep(0.05)
 
+    def _turn_at(self, xy, direction, region, anchor, radius, session, deadline):
+        """Retry one stalled stationary turn, never a travel or a safety failure."""
+        for attempt in range(2):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise RuntimeError("turn deadline exceeded")
+            result = self.navigation.go_to(
+                *xy, yaw=direction, timeout=min(remaining, 32.0), observation_session=session,
+            )
+            if (result.epoch, result.map_id) != session:
+                raise RuntimeError("turn session changed")
+            if not result.succeeded:
+                if (attempt or result.state != "TIMED_OUT" or not result.reason.startswith(
+                        ("settled pose not confirmed", "arrival stalled"))):
+                    raise RuntimeError(f"turn: {result.reason}")
+                self.log(f"[mission 2] recheck stopped turn: {result.reason}")
+            end = self._entry_pose(session)
+            current = (end.x, end.y)
+            if (start_region(*current) != region or dist(current, anchor) > radius + 1e-9
+                    or dist(current, xy) > 0.50 + 1e-9):
+                raise RuntimeError("turn left the alignment area")
+            if result.succeeded:
+                return end
+            xy = current
+
     def _enter_room(self, door):
         pose = self._entry_pose(timeout=45.0)
         self._route_epoch = pose.epoch
@@ -323,9 +348,8 @@ class Mission2(Mission):
                 if abs(gap) <= 0.12:
                     return pose
                 yaw = remainder(pose.yaw + max(-0.66, min(0.66, gap)), 2 * pi)
-                pose = leg("align", (pose.x, pose.y), yaw, region)
-                if dist((pose.x, pose.y), anchor) > radius:
-                    raise RuntimeError("pivot drifted out of alignment area")
+                pose = self._turn_at((pose.x, pose.y), yaw, region, anchor, radius, session, deadline)
+                self.log(f"[mission 2] align -> {(pose.x, pose.y, pose.yaw)}")
             if abs(remainder(direction - pose.yaw, 2 * pi)) > 0.12:
                 raise RuntimeError("alignment heading unconfirmed")
             return pose
@@ -353,13 +377,14 @@ class Mission2(Mission):
                     and abs(pose.x - door.x) <= 0.19):
                 # A retreat just to face the entrance can cause a second U-turn.
                 # Keep both the corridor check and the measured entry gate.
+                door_anchor = (door.x, pose.y)
                 for _ in range(6):
                     gap = remainder(SEARCH_HEADINGS[0] - pose.yaw, 2 * pi)
                     if abs(gap) <= 0.12:
                         break
                     heading = pose.yaw + max(-0.66, min(0.66, gap))
-                    pose = leg("face_door", (pose.x, pose.y), remainder(heading, 2 * pi),
-                               Region.CORRIDOR.value)
+                    pose = self._turn_at((pose.x, pose.y), remainder(heading, 2 * pi),
+                                         Region.CORRIDOR.value, door_anchor, 0.50, session, deadline)
                     if abs(pose.x - door.x) > 0.30 or door.y - pose.y < 0.85:
                         break
                 d = door.y - pose.y
@@ -408,15 +433,8 @@ class Mission2(Mission):
         if (region_at(turn.x, turn.y) != Region.CONE_ROOM.value
                 or dist((turn.x, turn.y), viewpoint) > 0.55):
             raise RuntimeError("camera turn outside observation area")
-        pivot = (turn.x, turn.y)
-        view = self.navigation.go_to(
-            *pivot, yaw=direction, timeout=65.0,
-            observation_session=session,
-        )
-        if not view.succeeded:
-            raise RuntimeError(f"cone room observation point: {view.reason}")
-        if (view.epoch, view.map_id) != session:
-            raise RuntimeError("localization changed between cone views")
+        self._turn_at((turn.x, turn.y), direction, Region.CONE_ROOM.value,
+                      viewpoint, 0.55, session, monotonic() + 65.0)
 
     def _find_and_approach(self, color):
         entrance = get_entrance(Region.CONE_ROOM)

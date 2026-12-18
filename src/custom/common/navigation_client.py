@@ -274,7 +274,7 @@ class NavigationClient:
         if pose is None or len(pose) < 2 or not all(math.isfinite(v) for v in pose):
             return False
         if 'settled_pivot_xy' not in nav:
-            return math.dist(pose[:2], target) <= tolerance
+            return math.dist(pose[:2], target) <= tolerance + 1e-9
         # A stopped pan is bound to the original request and the same map.
         # Its current pose must agree with the controller's measured stop.
         if (yaw is None or len(pose) < 3 or nav.get('reason') != 'POSITION_AND_STOP_CONFIRMED'
@@ -286,9 +286,9 @@ class NavigationClient:
         except ValueError:
             return False
         return (math.dist(requested, target) < 1e-6
-                and math.dist(pivot, target) <= 0.50
-                and math.dist(pose[:2], target) <= 0.50
-                and math.dist(pose[:2], pivot) <= tolerance
+                and math.dist(pivot, target) <= 0.50 + 1e-9
+                and math.dist(pose[:2], target) <= 0.50 + 1e-9
+                and math.dist(pose[:2], pivot) <= tolerance + 1e-9
                 and abs(math.remainder(pose[2] - yaw, 2 * math.pi)) <= 0.12)
 
     def _drive(self, goal_id, goal_map, epoch, respawn_count, deadline):
@@ -327,6 +327,7 @@ class NavigationClient:
         map_yaw = payload['yaw'] if self._requested_yaw is not None else None
         sent_at = time.monotonic()
         terminal_at = None
+        aligning_since = None
         report_at = sent_at + 10.0
         last_publish = -math.inf
         acked = False
@@ -397,6 +398,25 @@ class NavigationClient:
                 self.node.log('[navigation] localization recovered; resuming the same goal')
                 holding = False
             unavailable_since = None
+            if cone and acked:
+                # These states bypass the path follower's progress watchdog.
+                now = time.monotonic()
+                if nav.get('state') != 'SUCCEEDED':
+                    settled_since = None
+                if (nav.get('state') == 'ACTIVE' and nav.get('reason') in
+                        ('ALIGNING_AT_GOAL', 'BRAKING_AT_PIVOT', 'SETTLING_AT_GOAL')):
+                    if aligning_since is None:
+                        aligning_since = now
+                    if now - aligning_since >= 20.0:
+                        raise TimeoutError(f"arrival stalled: {nav.get('reason')} "
+                                           f"target={goal_map} pose={nav.get('pose_xy')}")
+                else:
+                    aligning_since = None
+                if terminal_at is not None and now - terminal_at > 3.0 + float(
+                    self.node.get_parameter('arrival_settle_sec').value
+                ):
+                    raise TimeoutError(f"settled pose not confirmed: target={goal_map} "
+                                       f"pose={nav.get('pose_xy')}")
             if nav.get('id') == goal_id and nav.get('state') == 'SUCCEEDED':
                 pose = self.node.pose(timeout=0.05)
                 tolerance = float(self.node.get_parameter('arrival_tolerance_m').value)
@@ -408,10 +428,6 @@ class NavigationClient:
                         terminal_at = time.monotonic()
                         self.node.log(f"[navigation] stopped target={goal_map} pose={pose} "
                                       f"pivot={nav.get('settled_pivot_xy')} yaw={map_yaw}")
-                    if time.monotonic() - terminal_at > 3.0 + float(
-                        self.node.get_parameter('arrival_settle_sec').value
-                    ):
-                        raise TimeoutError(f'settled pose not confirmed: target={goal_map} pose={pose}')
                 else:
                     confirmed = pose is not None and math.hypot(
                         pose[0] - goal_map[0], pose[1] - goal_map[1]

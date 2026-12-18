@@ -925,7 +925,7 @@ class Navigator(Node):
     def _pivot_distance(self, now, speed, spin):
         """Brake before moving an in-place camera pivot. Never shift a travel goal."""
         xy = self.last_pose[:2]
-        if np.linalg.norm(xy - self.goal) > 0.50:
+        if np.linalg.norm(xy - self.goal) > 0.50 + 1e-9:
             self.finish('FAILED', 'PIVOT_OUTSIDE_OBSERVATION_AREA')
             return None
         distance = float(np.linalg.norm(xy - self.pivot_anchor))

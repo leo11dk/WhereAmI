@@ -23,9 +23,17 @@ class CameraPivotTests(TestCase):
         self.go = Mock(return_value=NS(succeeded=True, epoch='e', map_id='m'))
         task.navigation = NS(go_to=self.go)
 
+    def measured_turns(self, starts):
+        # Each turn now reads TF again before returning to the camera.
+        # Use the next measured start for that sample and hold the last one.
+        samples = []
+        for i, start in enumerate(starts):
+            samples.extend([start, starts[min(i + 1, len(starts) - 1)]])
+        self.task._entry_pose = Mock(side_effect=samples)
+
     def test_each_turn_uses_measured_pivot(self):
         points = [(15.51, 22.11), (15.46, 22.17), (15.52, 22.24)]
-        self.task._entry_pose = Mock(side_effect=[
+        self.measured_turns([
             NS(x=x, y=y, yaw=yaw) for (x, y), yaw in
             zip(points, (pi / 2, pi / 2 - .55, pi / 2))
         ])
@@ -40,7 +48,7 @@ class CameraPivotTests(TestCase):
         self.go.assert_not_called()
 
     def test_overshoot_uses_a_fresh_pivot_before_finishing_turn(self):
-        self.task._entry_pose = Mock(side_effect=[
+        self.measured_turns([
             NS(x=15.54, y=22.06, yaw=1.53),
             NS(x=15.54, y=22.10, yaw=.988),
             NS(x=15.47, y=22.16, yaw=1.29),
@@ -58,6 +66,6 @@ class CameraPivotTests(TestCase):
             NS(x=15.54, y=22.06, yaw=1.65),
             NS(x=14.81, y=22.12, yaw=1.34),
         ])
-        with self.assertRaisesRegex(RuntimeError, 'outside observation area'):
+        with self.assertRaisesRegex(RuntimeError, 'turn left the alignment area'):
             self.task._find_and_approach('blue')
         self.assertEqual(self.go.call_count, 1)
