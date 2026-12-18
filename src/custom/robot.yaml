@@ -24,7 +24,7 @@ walking:
   policy: null
   # max_vel clips /cmd_vel: vx/vy in m/s, wz in rad/s.
   max_vel:
-    vx: 0.6
+    vx: 1.0
     vy: 0.4
     wz: 0.7
 
