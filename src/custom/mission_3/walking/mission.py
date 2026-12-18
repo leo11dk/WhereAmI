@@ -12,11 +12,12 @@ from custom.common.landmarks import LandmarkId, get_landmark
 from custom.common.navigation_client import NavigationClient
 from haic_navigation.geometry import matrix_pose, se2_matrix
 from haic_sensors.core import read_xyz
-from mission_api import DONE, FAIL, Mission, MissionResult
+from custom.common.walking.mission import WalkingMission as Mission
+from mission_api import DONE, FAIL, MissionResult
 
 from .floor_map import BANKS, EAST_LINK, WEST_LINK, FloorMap
 
-STRAIGHT_SPEED = 1.0
+STRAIGHT_SPEED = .45
 TURN_SPEED = .70
 CONTROL_INTERVAL = .05
 # Interior faces of the two public end walls, each 8 cm thick.

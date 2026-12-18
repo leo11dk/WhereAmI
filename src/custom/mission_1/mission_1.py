@@ -8,7 +8,8 @@ SRC_ROOT = Path(__file__).resolve().parents[2]
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from mission_api import FAIL, Mission, MissionResult, run_standalone
+from custom.common.walking.mission import WalkingMission as Mission
+from mission_api import FAIL, MissionResult, run_standalone
 from custom.common.navigation_client import NavigationClient, finite_goal
 
 
