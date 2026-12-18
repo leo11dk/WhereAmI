@@ -669,6 +669,7 @@ class Navigator(Node):
         self.path, self.free, self.path_index = path, free, 0
         self.state, self.reason = 'ACTIVE', 'FOLLOWING_PATH'
         self.started = self.last_progress = self.now()
+        self.progress_pose = current[:2].copy()
         self.best_distance = float(np.linalg.norm(target - current[:2]))
         self.blocked_since = None
         self.last_tick = self.now()
@@ -1037,14 +1038,26 @@ class Navigator(Node):
     def _advance_waypoint(self, pose, distance, now):
         if distance < self.best_distance - 0.03:
             self.best_distance, self.last_progress = distance, now
-        # Distance-to-goal can temporarily increase on a detour; waypoint progress
-        # also refreshes the watchdog, below.
-        while (
-            self.path_index < len(self.path) - 1
-            and np.linalg.norm(self.path[self.path_index] - pose[:2]) < 0.15
-        ):
+        # A fresh plan always begins at the robot. Removing that point
+        # is not evidence of motion. A real detour can still make progress.
+        mark = getattr(self, 'progress_pose', None)
+        if mark is None or np.linalg.norm(pose[:2] - mark) > 0.10:
+            self.progress_pose = pose[:2].copy()
+            if mark is not None:
+                self.last_progress = now
+        while self.path_index < len(self.path) - 1:
+            gap = np.linalg.norm(self.path[self.path_index] - pose[:2])
+            if gap >= 0.15:
+                break
+            # A short corner may be the only safe path around a jamb.
+            nxt = self.path[self.path_index + 1]
+            if not segment_free(self.free, self.geom, pose[:2], nxt):
+                if gap < 1e-6:
+                    self.path_recovery.invalidate(now)
+                    self._request_replan('PATH_SEGMENT_BLOCKED', now)
+                    return None
+                break
             self.path_index += 1
-            self.last_progress = now
             self.waypoint_best = None
         waypoint = self.path[self.path_index]
         waypoint_distance = float(np.linalg.norm(waypoint - pose[:2]))
@@ -1054,7 +1067,9 @@ class Navigator(Node):
             and waypoint_distance < self.path_recovery.target_tolerance_m
         ):
             self.map_dirty = True
-        if self.waypoint_best is None or waypoint_distance < self.waypoint_best - 0.03:
+        if self.waypoint_best is None:
+            self.waypoint_best = waypoint_distance
+        elif waypoint_distance < self.waypoint_best - 0.03:
             self.waypoint_best, self.last_progress = waypoint_distance, now
         if now - self.last_progress > self.p('stall_timeout_sec'):
             self.finish('FAILED', 'NO_PROGRESS')

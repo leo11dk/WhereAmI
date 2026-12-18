@@ -142,6 +142,40 @@ class TransitionTests(unittest.TestCase):
         n.occupancy[30, 33] = -1
         self.assertAlmostEqual(n._clearance(p, False, door), .50)
 
+    def test_short_corner_is_kept_until_line_of_sight_opens(self):
+        n = self.node
+        n.geom = planning.GridGeometry(.1, 0., 0., 0.)
+        n.free = np.ones((12, 12), dtype=bool)
+        n.free[5, 5] = False
+        p = np.array([.45, .45, 0.])
+        # A vertical first leg followed by a diagonal clearing the blocked cell.
+        corner = np.array([.45, .59])
+        goal = np.array([.72, .99])
+        self.assertTrue(planning.segment_free(n.free, n.geom, p[:2], corner))
+        self.assertTrue(planning.segment_free(n.free, n.geom, corner, goal))
+        self.assertFalse(planning.segment_free(n.free, n.geom, p[:2], goal))
+        n.path = [p[:2].copy(), corner, goal]
+        n.goal = goal
+        n.last_progress, n.best_distance = 0., 1.
+        n.path_index = 0
+        n.waypoint_best = None
+        self.assertIs(n._advance_waypoint(p, .6, 1.), corner)
+        self.assertIs(n._advance_waypoint(np.array([*corner, 0.]), .48, 2.), goal)
+        self.assertEqual(len(n.path_recovery.invalidations), 0)
+
+    def test_replanning_same_start_is_not_motion(self):
+        n = self.node
+        p = n.pose()
+        n.free = np.ones_like(n.occupancy, dtype=bool)
+        n.last_progress, n.best_distance = 0., 1.
+        n.goal = p[:2] + [1., 0.]
+        for now in (1., 8., params['stall_timeout_sec']+.1):
+            n.path = [p[:2].copy(), n.goal.copy()]
+            n.path_index = 0
+            n.waypoint_best = None
+            n._advance_waypoint(p, 1., now)
+        self.assertIn(('done', ('FAILED', 'NO_PROGRESS')), self.events)
+
     def test_missing_rays_do_not_relax_margin(self):
         n=self.node
         n.occupancy[32,30]=100
