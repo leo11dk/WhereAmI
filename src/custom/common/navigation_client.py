@@ -244,7 +244,11 @@ class NavigationClient:
             ):
                 try:
                     transform = self.node._tf().lookup_transform('map', 'world', Time())
-                    return world_to_map_xy(gx, gy, transform), epoch
+                    xy = world_to_map_xy(gx, gy, transform)
+                    # Keep the map that produced xy even if the next callback
+                    # replaces the current map before the goal is sent.
+                    self._ready_map_id = map_id
+                    return xy, epoch
                 except Exception:
                     pass  # bounded below; no pose/config fallback
             self._wait_tick()
@@ -269,8 +273,56 @@ class NavigationClient:
             'id': goal_id, 'hold': hold, 'reason': 'WAIT_FRESH_LOCALIZATION',
         })))
 
-    def _drive(self, goal_id, goal_map, epoch, respawn_count, deadline):
-        map_id = self._state('localization')[0].get('map_id')
+    @staticmethod
+    def _arrival_confirmed(nav, pose, target, yaw, epoch, map_id, tolerance):
+        if pose is None or len(pose) < 2 or not all(math.isfinite(v) for v in pose):
+            return False
+        if (yaw is not None and nav and (len(pose) < 3
+                or abs(math.remainder(pose[2] - yaw, 2 * math.pi)) > 0.12 + 1e-9)):
+            return False
+        if 'settled_pivot_xy' not in nav:
+            return math.dist(pose[:2], target) <= tolerance + 1e-9
+        # A stopped pan is bound to the original request and the same map.
+        # Its current pose must agree with the controller's measured stop.
+        if (yaw is None or len(pose) < 3 or nav.get('reason') != 'POSITION_AND_STOP_CONFIRMED'
+                or nav.get('epoch') != epoch or nav.get('map_id') != map_id):
+            return False
+        try:
+            pivot = finite_goal(nav['settled_pivot_xy'])
+            requested = finite_goal(nav.get('goal_xy'))
+        except ValueError:
+            return False
+        return (math.dist(requested, target) < 1e-6
+                and math.dist(pivot, target) <= 0.50 + 1e-9
+                and math.dist(pose[:2], target) <= 0.50 + 1e-9
+                and math.dist(pose[:2], pivot) <= tolerance + 1e-9)
+
+    def _check_session(self, epoch, map_id, respawn_count):
+        self._check_running()
+        if self._respawn_count() != respawn_count:
+            raise RuntimeError('public respawn event requires a new navigation goal')
+        loc, align, odom = (self._state(n)[0] for n in ('localization','alignment','odometry'))
+        if (loc.get('epoch') != epoch or odom.get('epoch') != epoch
+                or align.get('epoch', epoch) != epoch):
+            self.node.log(f"[navigation] epoch {epoch} -> odom={odom.get('epoch')} "
+                          f"localization={loc.get('epoch')} reason={odom.get('epoch_reason')}")
+            raise RuntimeError('odometry epoch changed')
+        if loc.get('map_id') != map_id or align.get('map_id') != map_id:
+            raise RuntimeError('world/map calibration no longer matches the localized map')
+
+    @staticmethod
+    def _check_reply(nav, goal_map, epoch, map_id):
+        if nav.get('epoch', epoch) != epoch or nav.get('map_id', map_id) != map_id:
+            raise RuntimeError('navigation reply session changed')
+        if 'goal_xy' in nav:
+            try:
+                xy = finite_goal(nav['goal_xy'])
+            except ValueError as exc:
+                raise RuntimeError('invalid navigation reply target') from exc
+            if math.dist(xy, goal_map) >= 1e-6:
+                raise RuntimeError('navigation reply target changed')
+
+    def _drive(self, goal_id, goal_map, epoch, respawn_count, deadline, map_id):
         request = self._String(
             data=json.dumps(
                 {
@@ -283,6 +335,11 @@ class NavigationClient:
                 }
             )
         )
+        cone = getattr(self.node, 'MISSION', None) == 2
+        if cone:
+            payload = json.loads(request.data)
+            payload['cone_mission'] = True
+            request.data = json.dumps(payload)
         if self._requested_yaw is not None:
             transform = self.node._tf().lookup_transform(
                 'map', 'world', self._ros_time()
@@ -297,7 +354,13 @@ class NavigationClient:
                 math.cos(self._requested_yaw + yaw_offset),
             )
             request.data = json.dumps(payload)
+        map_yaw = payload['yaw'] if self._requested_yaw is not None else None
         sent_at = time.monotonic()
+        terminal_at = None
+        aligning_since = last_alignment = None
+        best_angle = math.inf
+        last_owned_at = None
+        report_at = sent_at + 10.0
         last_publish = -math.inf
         acked = False
         settled_since = None
@@ -308,33 +371,27 @@ class NavigationClient:
             self.node.get_parameter('localization_recovery_timeout_sec').value
         )
         while time.monotonic() < deadline:
-            self._check_running()
-            if self._respawn_count() != respawn_count:
-                raise RuntimeError(
-                    'public respawn event requires a new navigation goal'
-                )
-            odometry_epoch = self._state('odometry')[0].get('epoch')
-            if (self._state('localization')[0].get('epoch') != epoch
-                    or (odometry_epoch is not None and odometry_epoch != epoch)):
-                raise RuntimeError('odometry epoch changed')
-            if (
-                self._state('localization')[0].get('map_id') != map_id
-                or self._state('alignment')[0].get('map_id') != map_id
-            ):
-                raise RuntimeError(
-                    'world/map calibration no longer matches the localized map'
-                )
+            self._check_session(epoch, map_id, respawn_count)
             nav, received = self._state('navigation')
             if nav.get('id') == goal_id:
                 acked = True
                 if received is None or time.monotonic() - received > 3.0:
                     raise TimeoutError('navigation status became stale')
+                last_owned_at = received
                 state = nav.get('state')
                 if state in ('FAILED', 'CANCELED'):
                     raise RuntimeError(
                         'navigation ' + state + ': ' + str(nav.get('reason', ''))
                     )
+                self._check_reply(nav, goal_map, epoch, map_id)
             elif acked:
+                # Cancel retries may replay an old terminal verdict. It neither
+                # owns the robot nor refreshes the current request's heartbeat.
+                if (nav.get('id') and nav.get('state') in ('SUCCEEDED','CANCELED','FAILED')
+                        and time.monotonic() - last_owned_at <= 3.0):
+                    settled_since = None
+                    self._wait_tick()
+                    continue
                 raise RuntimeError('navigation ownership changed to a different goal')
             healthy = (
                 self._fresh('localization')
@@ -344,7 +401,7 @@ class NavigationClient:
             )
             if not healthy:
                 now = time.monotonic()
-                settled_since = None
+                settled_since = terminal_at = None
                 if unavailable_since is None:
                     unavailable_since = now
                     self.node.log('[navigation] localization temporarily unavailable; holding goal')
@@ -363,11 +420,48 @@ class NavigationClient:
                 self.node.log('[navigation] localization recovered; resuming the same goal')
                 holding = False
             unavailable_since = None
+            if acked:
+                # These states bypass the path follower's progress watchdog.
+                now = time.monotonic()
+                if nav.get('state') != 'SUCCEEDED':
+                    settled_since = terminal_at = None
+                if (cone and nav.get('state') == 'ACTIVE' and nav.get('reason') in
+                        ('ALIGNING_AT_GOAL', 'BRAKING_AT_PIVOT', 'SETTLING_AT_GOAL')):
+                    if aligning_since is None:
+                        aligning_since = now
+                    last_alignment = now
+                    gap = nav.get('yaw_error_rad')
+                    if (type(gap) in (float, int) and math.isfinite(gap)
+                            and abs(gap) + 0.05 < best_angle):
+                        best_angle = abs(gap)
+                        aligning_since = now
+                    if now - aligning_since >= 20.0:
+                        raise TimeoutError(f"arrival stalled: {nav.get('reason')} "
+                                           f"target={goal_map} pose={nav.get('pose_xy')}")
+                elif last_alignment is not None and now - last_alignment >= 1.0:
+                    aligning_since = last_alignment = None
+                    best_angle = math.inf
+                # A shifted pivot depends on a recent reference. Ordinary
+                # stops may wait a little longer for a fresh transform.
+                window = 3.0 if 'settled_pivot_xy' in nav else 5.0
+                if cone and terminal_at is not None and now - terminal_at > window + float(
+                    self.node.get_parameter('arrival_settle_sec').value
+                ):
+                    raise TimeoutError(f"settled pose not confirmed: target={goal_map} "
+                                       f"pose={nav.get('pose_xy')}")
             if nav.get('id') == goal_id and nav.get('state') == 'SUCCEEDED':
                 pose = self.node.pose(timeout=0.05)
-                if pose is None or math.hypot(
-                    pose[0] - goal_map[0], pose[1] - goal_map[1]
-                ) > float(self.node.get_parameter('arrival_tolerance_m').value):
+                tolerance = float(self.node.get_parameter('arrival_tolerance_m').value)
+                if terminal_at is None:
+                    terminal_at = time.monotonic()
+                    self.node.log(f"[navigation] stopped target={goal_map} pose={pose} "
+                                  f"pivot={nav.get('settled_pivot_xy')} yaw={map_yaw}")
+                # Only M2 has a distinct in-place camera goal. A regular leg
+                # always verifies the original map point, including on replay.
+                confirmed = self._arrival_confirmed(
+                    nav if cone else {}, pose, goal_map, map_yaw, epoch, map_id, tolerance
+                )
+                if not confirmed:
                     settled_since = None
                 else:
                     if settled_since is None:
@@ -375,7 +469,24 @@ class NavigationClient:
                     if time.monotonic() - settled_since >= float(
                         self.node.get_parameter('arrival_settle_sec').value
                     ):
-                        return
+                        # pose() may block while a new goal, respawn or cancel arrives.
+                        self._check_session(epoch, map_id, respawn_count)
+                        current, stamp = self._state('navigation')
+                        if (current.get('id') == goal_id and current.get('state') == 'SUCCEEDED'
+                                and stamp is not None and time.monotonic() - stamp <= 3.0
+                                and time.monotonic() < deadline and self._fresh('navigation')
+                                and self._fresh('localization') and self._fresh('odometry')
+                                and self._fresh('alignment', sim_limit=3.0)):
+                            self._check_reply(current, goal_map, epoch, map_id)
+                            if self._arrival_confirmed(
+                                current if cone else {}, pose, goal_map, map_yaw, epoch, map_id, tolerance
+                            ):
+                                return
+                        settled_since = None
+            if time.monotonic() >= report_at:
+                self.node.log(f"[navigation] waiting {goal_id} {nav.get('state')} "
+                              f"{nav.get('reason')} target={goal_map} pose={nav.get('pose_xy')}")
+                report_at = time.monotonic() + 10.0
             if not acked and time.monotonic() - last_publish >= 1.0:
                 self._goal_pub.publish(request)
                 last_publish = time.monotonic()
@@ -507,19 +618,20 @@ class NavigationClient:
         self._cancel(goal_id)
 
     def go_to_landmark(
-        self, landmark: LandmarkId | str, *, yaw=None, timeout=None
+        self, landmark: LandmarkId | str, *, yaw=None, timeout=None, inside_goal=None
     ) -> NavigationResult:
         """Execute one owned, bounded room/corridor route to a published target."""
         target = get_landmark(landmark)
+        goal = target.navigation_xy if inside_goal is None else finite_goal(inside_goal)
         yaw = target.yaw if yaw is None else yaw
         deadline = self._navigation_deadline(yaw, timeout)
         self._begin_request()
         legs = []
-        result = NavigationResult('FAILED', 'ROUTE_NOT_STARTED', None, target.navigation_xy, None, None, None)
+        result = NavigationResult('FAILED', 'ROUTE_NOT_STARTED', None, goal, None, None, None)
         try:
             ready_deadline = min(deadline, time.monotonic() +
                 self.node.get_parameter('ready_timeout_sec').value)
-            self._wait_ready(*target.navigation_xy, ready_deadline)
+            self._wait_ready(*goal, ready_deadline)
             position = self.get_position()
             while not position.valid and time.monotonic() < ready_deadline:
                 self._check_running()
@@ -529,7 +641,10 @@ class NavigationClient:
                 raise RuntimeError('ROUTE_POSITION_UNAVAILABLE: ' + position.reason)
             initial_epoch, initial_map = position.epoch, position.map_id
             respawns = self._respawn_count()
-            waypoints = plan_landmark_route((position.x, position.y), target.id)
+            waypoints = plan_landmark_route(
+                (position.x, position.y), target.id,
+                inside_goal=goal if inside_goal is not None else None,
+            )
             self.node.log('[landmark route] ' + json.dumps([
                 dict(stage=w.stage, xy=w.xy) for w in waypoints]))
             for index, waypoint in enumerate(waypoints):
@@ -543,6 +658,20 @@ class NavigationClient:
                     yaw if index == len(waypoints) - 1 else None, deadline,
                     allow_respawn_retry=False)
                 observed = self.get_position()
+                until = min(deadline, time.monotonic() + 2.0)
+                if result.succeeded and not observed.valid:
+                    self.node.log(f'[landmark] {waypoint.stage} waiting for pose: {observed.reason}')
+                while result.succeeded and not observed.valid and time.monotonic() < until:
+                    self._check_running()
+                    if self._respawn_count() != respawns:
+                        raise RuntimeError('LANDMARK_ROUTE_INTERRUPTED_BY_RESPAWN')
+                    if (observed.epoch not in (None, initial_epoch)
+                            or observed.map_id not in (None, initial_map)):
+                        raise RuntimeError('LANDMARK_ROUTE_LOCALIZATION_CHANGED')
+                    self._wait_tick()
+                    observed = self.get_position()
+                if result.succeeded and self._respawn_count() != respawns:
+                    raise RuntimeError('LANDMARK_ROUTE_INTERRUPTED_BY_RESPAWN')
                 region = 'unknown'
                 if observed.valid:
                     try:
@@ -563,13 +692,13 @@ class NavigationClient:
                     raise RuntimeError('LANDMARK_ROUTE_POSITION_OR_SESSION_CHANGED')
                 if waypoint.expected_region and region != waypoint.expected_region:
                     raise RuntimeError('ROUTE_REGION_NOT_CONFIRMED: ' + waypoint.stage)
-            result = replace(result, goal_world=target.navigation_xy,
-                goal_map=result.goal_map if legs and legs[-1]['stage'] == 'landmark' else None,
+            result = replace(result, goal_world=goal,
+                goal_map=result.goal_map if legs and legs[-1]['stage'] in ('landmark', 'room_goal') else None,
                 route=tuple(legs))
         except (RuntimeError, TimeoutError, ValueError) as exc:
             state = ('CANCELED' if isinstance(exc, NavigationCanceled) else
                      'TIMED_OUT' if isinstance(exc, TimeoutError) else 'FAILED')
-            result = replace(result, state=state, reason=str(exc), goal_world=target.navigation_xy,
+            result = replace(result, state=state, reason=str(exc), goal_world=goal,
                              goal_map=None, route=tuple(legs))
         finally:
             with self._state_lock:
@@ -578,10 +707,12 @@ class NavigationClient:
         return result
 
     def go_to_entrance(
-        self, region: Region | str, *, yaw=None, timeout=None
+        self, region: Region | str, *, yaw=None, timeout=None, inside_goal=None
     ) -> NavigationResult:
         """Reach a physical doorway via the shared room/corridor route."""
-        return self.go_to_landmark(get_entrance(region).id, yaw=yaw, timeout=timeout)
+        return self.go_to_landmark(
+            get_entrance(region).id, yaw=yaw, timeout=timeout, inside_goal=inside_goal,
+        )
 
     def _navigation_deadline(self, yaw, timeout):
         if yaw is not None and (type(yaw) not in (int, float) or not math.isfinite(yaw)):
@@ -598,17 +729,21 @@ class NavigationClient:
         with self._state_lock:
             self._last_result = None
 
-    def go_to(self, x, y, yaw=None, timeout=None) -> NavigationResult:
-        """Move directly to a coordinate; no semantic room routing."""
+    def go_to(self, x, y, yaw=None, timeout=None, *, observation_session=None) -> NavigationResult:
+        """Move to world XY, optionally bound to the (epoch, map_id) of a sensor observation."""
         gx, gy = finite_goal([x, y])
         deadline = self._navigation_deadline(yaw, timeout)
         self._begin_request()
         try:
-            return self._go_to_point(gx, gy, yaw, deadline)
+            return self._go_to_point(
+                gx, gy, yaw, deadline, allow_respawn_retry=observation_session is None,
+                observation_session=observation_session,
+            )
         finally:
             self._move_lock.release()
 
-    def _go_to_point(self, gx, gy, yaw, deadline, allow_respawn_retry=True):
+    def _go_to_point(self, gx, gy, yaw, deadline, allow_respawn_retry=True,
+                     observation_session=None):
         goal_id = goal_map = epoch = map_id = None
         result = None
         self._requested_yaw = yaw
@@ -619,6 +754,7 @@ class NavigationClient:
             recoveries = 0
             while time.monotonic() < deadline:
                 observed = self._respawn_count()
+                self._ready_map_id = None
                 goal_map, epoch = self._wait_ready(
                     gx,
                     gy,
@@ -633,7 +769,9 @@ class NavigationClient:
                     if not allow_respawn_retry:
                         raise RuntimeError('LANDMARK_ROUTE_INTERRUPTED_BY_RESPAWN')
                     continue
-                map_id = self._state('localization')[0].get('map_id')
+                map_id = self._ready_map_id or self._state('localization')[0].get('map_id')
+                if observation_session is not None and (epoch, map_id) != observation_session:
+                    raise RuntimeError('navigation observation is from an old localization session')
                 goal_id = uuid.uuid4().hex
                 with self._state_lock:
                     self._active_id = goal_id
@@ -641,7 +779,7 @@ class NavigationClient:
                     f'[navigation] world goal ({gx:.3f},{gy:.3f}), map goal {goal_map}; request {goal_id}'
                 )
                 try:
-                    self._drive(goal_id, goal_map, epoch, observed, deadline)
+                    self._drive(goal_id, goal_map, epoch, observed, deadline, map_id)
                     result = NavigationResult(
                         'SUCCEEDED',
                         'POSITION_AND_STOP_CONFIRMED',

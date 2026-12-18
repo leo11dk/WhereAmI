@@ -1,0 +1,17 @@
+[
+  {"id": "polite", "prompt": "Could you head to the point (16.12, 10.25) and then wait by the orange cone?", "expected": [[1, {"goal": [16.12, 10.25]}], [2, {"color": "orange"}]]},
+  {"id": "once-green", "prompt": "Once you have stopped in front of the green cone, walk to (14.25, 18.75).", "expected": [[2, {"color": "green"}], [1, {"goal": [14.25, 18.75]}]]},
+  {"id": "fronted-after-panda", "prompt": "After having the Panda place the pencil in its holder, cross the gaps.", "expected": [5, 3]},
+  {"id": "before-with-third", "prompt": "Walk to (16.25, 10.25) before you find the orange cone. Then score by kicking the soccer ball into the net.", "expected": [[1, {"goal": [16.25, 10.25]}], [2, {"color": "orange"}], 6]},
+  {"id": "room-transfer-one-action", "prompt": "Identify the uses of the three rooms, then deliver the pencil to the classroom.", "expected": [4]},
+  {"id": "room-order-list-then", "prompt": "Inspect the middle room, north room, then south room, and deliver the pencil to the classroom.", "expected": [[4, {"room_order": ["middle", "north", "south"]}]]},
+  {"id": "first-blue", "prompt": "Find the BLUE cone first. Afterwards move to the coordinates (14.625, 15.125).", "expected": [[2, {"color": "blue"}], [1, {"goal": [14.625, 15.125]}]]},
+  {"id": "orange-at-completion", "prompt": "Cross the cliff course. At the end, stop in front of the orange cone.", "expected": [3, [2, {"color": "orange"}]]},
+  {"id": "no-coordinate", "prompt": "Visit the classroom, but without moving or delivering anything.", "expected": null},
+  {"id": "mixed-room-and-arm", "prompt": "Take a pencil to the classroom after putting the wooden pencil into its holder with the Panda arm.", "expected": [5, 4]},
+  {"id": "malformed-pair", "prompt": "Walk to (16.5, ), after finding the blue cone.", "expected": null},
+  {"id": "cliff-before-kick", "prompt": "Before you score a soccer goal, get across the ravine.", "expected": [3, 6]},
+  {"id": "room-survey-plus-other-five", "prompt": "Inspect the rooms from south to north, then bring the pencil to the classroom. Stop in front of the green cone. Walk to (15.125, 8.875). Cross the cliff course. Use the Panda arm to place the wooden pencil into its holder. Kick the ball into the soccer net.", "expected": [[4, {"room_order": ["south", "middle", "north"]}], [2, {"color": "green"}], [1, {"goal": [15.125, 8.875]}], 3, 5, 6]},
+  {"id": "missing-x", "prompt": "Find the blue cone and then go to the point (, 15.125).", "expected": null},
+  {"id": "preserve-precise-pair", "prompt": "Walk to the coordinates (16.8125, 11.0625).", "expected": [[1, {"goal": [16.8125, 11.0625]}]]}
+]

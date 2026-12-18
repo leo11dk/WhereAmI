@@ -49,6 +49,10 @@ from .planning import (
 
 
 class Navigator(Node):
+    # Immutable until a new goal is accepted. Never shared between requests.
+    cone_stages = ()
+    cone_mission = False
+
     def __init__(self):
         super().__init__('haic_navigation')
         for k, v in NAVIGATION_DEFAULTS.items():
@@ -60,6 +64,7 @@ class Navigator(Node):
         self.map_error = 'WAIT_MAP'
         self.map_dirty = False
         self.observed_floor = None
+        self.floor_map_z = self.floor_stamp = None
         self.last_pose = None
         self.health_lost_wall = None
         self.pose_lost_wall = None
@@ -209,6 +214,7 @@ class Navigator(Node):
 
     def on_respawn(self, _msg):
         self.recovery.respawn(self.now())
+        self.observed_floor = self.floor_map_z = self.floor_stamp = None
         if self.state == 'ACTIVE':
             self.finish('FAILED', 'PUBLIC_RESPAWN_REQUIRES_NEW_GOAL')
         self.inputs.clear()
@@ -299,6 +305,8 @@ class Navigator(Node):
                     if self.p('online_mapping'):
                         floor = floor_height(points)
                         self.observed_floor = floor
+                        self.floor_map_z = float(rotation[2, 2] * floor + translation[2])
+                        self.floor_stamp = stamp
                     height = points[:, 2] - floor
                     keep = (
                         np.all(np.isfinite(points), axis=1)
@@ -310,8 +318,9 @@ class Navigator(Node):
                     )
                     points = points[keep]
                 points = (points @ rotation.T + translation)[:, :2]
-                # Retain one actual point in each occupied 5cm XY cell. Collision
-                # envelope below includes the cell diagonal as extra clearance.
+                # Keep the unthinned obstacle returns for close-range checks.
+                # Navigation and door fitting still see the 5 cm grid.
+                dense = points
                 if len(points):
                     _, ix = np.unique(
                         np.floor(points / 0.05).astype(np.int64),
@@ -319,7 +328,7 @@ class Navigator(Node):
                         return_index=True,
                     )
                     points = points[ix]
-                self.observations[key] = (points, stamp, wall, None)
+                self.observations[key] = (points, stamp, wall, None, dense)
                 self.processed[key] = stamp
             except TransformException:
                 # Same input can be retried once timestamped TF arrives.
@@ -350,6 +359,7 @@ class Navigator(Node):
                 return False, 'WAIT_OBSERVED_FLOOR'
         positive = (
             'max_vx',
+            'straight_cruise_vx',
             'max_wz',
             'max_accel',
             'max_angular_accel',
@@ -370,6 +380,7 @@ class Navigator(Node):
             not 0.1 <= self.p('robot_radius_m') <= 2
             or not 0 <= self.p('safety_margin_m') <= 1
             or not 0 < self.p('max_vx') <= 0.18
+            or not self.p('max_vx') <= self.p('straight_cruise_vx') <= 0.30
             or not 0 < self.p('max_wz') <= 0.35
             or not self.p('goal_tolerance_m') <= 0.3
             or not self.p('settle_sec') >= 0.5
@@ -440,7 +451,7 @@ class Navigator(Node):
             payload.update(
                 {
                     k: override[k]
-                    for k in ('id', 'state', 'reason', 'goal_xy')
+                    for k in ('id', 'state', 'reason', 'goal_xy', 'settled_pivot_xy')
                     if k in override
                 }
             )
@@ -454,11 +465,22 @@ class Navigator(Node):
             payload['goal_xy'] = self.goal.tolist()
         if self.last_pose is not None:
             payload['pose_xy'] = self.last_pose[:2].tolist()
+            if (override is None and self.state == 'ACTIVE'
+                    and getattr(self, 'goal_yaw', None) is not None):
+                payload['yaw_error_rad'] = float(wrap_angle(self.goal_yaw - self.last_pose[2]))
             if self.goal is not None:
                 payload['distance_m'] = float(
                     np.linalg.norm(self.goal - self.last_pose[:2])
                 )
+        # Only an accepted in-room stationary turn may finish at a shifted pivot.
+        if (override is None and self.state == 'SUCCEEDED'
+                and self.reason == 'POSITION_AND_STOP_CONFIRMED'
+                and getattr(self, 'pivot_anchor', None) is not None and self.cone_mission
+                and self.last_pose is not None):
+            payload['settled_pivot_xy'] = self.last_pose[:2].tolist()
         payload['observed_floor_z_m'] = self.observed_floor
+        payload['floor_map_z_m'] = self.floor_map_z
+        payload['floor_stamp_sim_sec'] = self.floor_stamp
         payload['client_hold'] = self.client_hold_since is not None
         msg = String()
         msg.data = json.dumps(payload, allow_nan=False)
@@ -492,6 +514,82 @@ class Navigator(Node):
                 y=msg.pose.position.y,
             )
         )
+
+    _TIGHT_PAD = 0.03
+    _LIVE_PAD = 0.075
+
+    def _collision_sample(self, key, narrow):
+        # A 5 cm cell may hide a closer hit by up to 7.07 cm. Only drop
+        # that allowance when testing every original return from this frame.
+        obs = self.observations[key]
+        if narrow and len(obs) > 4 and len(obs[4]):
+            return obs[4], 0.005
+        return obs[0], self._LIVE_PAD
+
+    def _near_door_goal(self, pose, target):
+        """Only a commanded approach to a published non-cliff opening."""
+        if target is None:
+            return False
+        from haic_navigation.public_map import DOOR_GEOMETRY, Region, get_landmark
+        body = self.p('robot_radius_m')
+        for door in DOOR_GEOMETRY:
+            mark = get_landmark(door.landmark)
+            if mark.region == Region.CLIFF_COURSE:
+                continue
+            x, y = mark.xy
+            if math.hypot(target[0] - x, target[1] - y) > self.geom.resolution:
+                continue
+            nx, ny = door.normal
+            dx, dy = pose[0] - x, pose[1] - y
+            return (abs(dx * nx + dy * ny) <= body + self.geom.resolution
+                    and abs(dx * ny - dy * nx) < door.width_m / 2 - body)
+        return False
+
+    def _clearance(self, pose, cone_mission, target=None):
+        """Use the tight footprint only where the normal start disk won't fit.
+
+        The online map is world anchored. Never relax an unknown footprint,
+        a border or a cliff approach. Occupied cells and live rays still apply.
+        """
+        body, extra = self.p('robot_radius_m'), self.p('safety_margin_m')
+        normal = body + extra
+        if not cone_mission and not self._near_door_goal(pose, target):
+            return normal
+        if not self.p('online_mapping') or extra <= self._TIGHT_PAD:
+            return normal
+        from haic_navigation.public_map import REGION_BOUNDS, Region
+        x0, x1, y0, y1 = REGION_BOUNDS[Region.CLIFF_COURSE]
+        guard = normal + self.geom.resolution
+        if (x0 - guard <= pose[0] <= x1 + guard
+                and y0 - guard <= pose[1] <= y1 + guard):
+            return normal
+        grid, step = self.occupancy, self.geom.resolution
+        x, y = self.geom.cell(pose[:2])
+        cells = math.ceil(normal / step + math.sqrt(0.5))
+        if x < cells or y < cells or x + cells >= grid.shape[1] or y + cells >= grid.shape[0]:
+            return normal
+        window = grid[y-cells:y+cells+1, x-cells:x+cells+1]
+        rows, cols = np.nonzero((window < 0) | (window > 35))
+        tight = body + self._TIGHT_PAD
+        constrained = observed = False
+        if rows.size:
+            distances = np.hypot(rows - cells, cols - cells) * step - step * math.sqrt(0.5)
+            near = distances <= normal
+            values = window[rows[near], cols[near]]
+            if np.any(values < 65) or np.any(distances <= tight):
+                return normal
+            constrained = bool(near.any())
+        for key in ('scan', 'cloud'):
+            points, pad = self._collision_sample(key, True)
+            if not len(points):
+                continue
+            observed = True
+            delta = points - pose[:2]
+            nearest = float(np.min(np.einsum('ij,ij->i', delta, delta)))
+            if not math.isfinite(nearest) or nearest <= (tight + pad) ** 2:
+                return normal
+            constrained |= nearest <= (normal + self._LIVE_PAD) ** 2
+        return tight if constrained and observed else normal
 
     def accept_goal(self, goal):
         if not isinstance(goal, dict):
@@ -532,14 +630,19 @@ class Navigator(Node):
             ):
                 raise ValueError('GOAL_YAW_MUST_BE_FINITE_RADIANS')
             current = self.pose()
+            cone_mission = goal.get('cone_mission') is True
+            stages = ()
+            if self.p('online_mapping'):
+                from haic_navigation.cone_door import exit_stages
+                stages = exit_stages(current, target)
             planner = plan_observed_path if self.p('online_mapping') else plan_path
             try:
                 path, free = planner(
                     self.occupancy,
                     self.geom,
                     current[:2],
-                    target,
-                    self.p('robot_radius_m') + self.p('safety_margin_m'),
+                    stages[0] if stages else target,
+                    self._clearance(current, cone_mission, target),
                 )
             except ValueError:
                 if not self.p('online_mapping'):
@@ -556,18 +659,42 @@ class Navigator(Node):
         self.map_dirty = False
         self.client_hold_since = self.pose_lost_wall = None
         self.goal_id, self.goal = ident, target
+        self.cone_mission = cone_mission
+        self.heading_ok_at = -math.inf
+        self.plan_clearance = self._clearance(current, cone_mission, target)
+        self.cone_stages = stages
         self.goal_yaw = None if yaw is None else wrap_angle(yaw)
         self.health_lost_wall = None
         self.goal_epoch = self.odometry_status.get('epoch')
         self.path, self.free, self.path_index = path, free, 0
         self.state, self.reason = 'ACTIVE', 'FOLLOWING_PATH'
         self.started = self.last_progress = self.now()
+        self.progress_pose = current[:2].copy()
         self.best_distance = float(np.linalg.norm(target - current[:2]))
         self.blocked_since = None
         self.last_tick = self.now()
         self.last_command = (0.0, 0.0)
+        self.last_vy = 0.0
         self.waypoint_best = None
-        self.arrival = ArrivalGate(self.p('goal_tolerance_m'), self.p('settle_sec'))
+        # Repeated yaw acquisition needs a short braking interval.
+        # The success gate still requires continuous in-tolerance samples.
+        self.pivot_active = False
+        self.pivot_braking = False
+        self.pivot_stable_since = None
+        self.pivot_anchor = None
+        self.heading_restarts = 0
+        self.turn_brake_until = -math.inf
+        self.arrival_radius = self.p('goal_tolerance_m')
+        # A stationary camera pan has an orientation target, not a waypoint
+        # to drive back to. Permit one step of drift only inside the room.
+        if cone_mission and yaw is not None and self.best_distance <= 0.04:
+            from haic_navigation.public_map import REGION_BOUNDS, Region
+            x0, x1, y0, y1 = REGION_BOUNDS[Region.CONE_ROOM]
+            x, y = target
+            if min(x - x0, x1 - x, y - y0, y1 - y) > 0.85:
+                self.arrival_radius = 0.32
+                self.pivot_anchor = target.copy()
+        self.arrival = ArrivalGate(self.arrival_radius, self.p('settle_sec'))
         self.publish_path()
         self.publish_status()
 
@@ -615,6 +742,9 @@ class Navigator(Node):
 
     def _stop_for_wait(self, reason):
         self.command(0.0, 0.0)
+        self.heading_ok_at = -math.inf
+        self.pivot_stable_since = None
+        self.turn_brake_until = -math.inf
         self.reason = 'HOLD: ' + reason
         if self.arrival is not None:
             self.arrival.update(self.now(), math.inf, 0.0, 0.0)
@@ -637,9 +767,10 @@ class Navigator(Node):
             self.reason = 'FOLLOWING_PATH'
         self.publish_status()
 
-    def command(self, vx, wz):
+    def command(self, vx, wz, vy=0.0):
         msg = Twist()
         msg.linear.x = float(vx)
+        self.last_vy = msg.linear.y = float(vy)
         msg.angular.z = float(wz)
         self.cmd_pub.publish(msg)
         self.last_command = (float(vx), float(wz))
@@ -673,10 +804,19 @@ class Navigator(Node):
             return
         self.pose_lost_wall = None
         self.last_pose = pose
+        if self.cone_stages:
+            from haic_navigation.cone_door import reached_stage
+            if reached_stage(pose, self.cone_stages[0]):
+                self.cone_stages = self.cone_stages[1:]
+                self.path_recovery = PathRecovery()
+                self.last_progress = now
+                self.waypoint_best = None
+                self._request_replan('CONE_EXIT_STAGE', now)
+                return
         if not self._refresh_path(pose, now):
             return
         distance = float(np.linalg.norm(self.goal - pose[:2]))
-        if self._settle_at_goal(distance, now):
+        if not self.cone_stages and self._settle_at_goal(distance, now):
             return
         waypoint = self._advance_waypoint(pose, distance, now)
         if waypoint is not None:
@@ -726,19 +866,96 @@ class Navigator(Node):
             [self.observations[key][0] for key in ('scan', 'cloud')],
         )
 
+    def _route_goal(self):
+        return np.asarray(self.cone_stages[0]) if self.cone_stages else self.goal
+
+    def _clear_start(self, pose, now, grid):
+        """Back out of one grid rounding band, only along the measured outward normal."""
+        if not (self.cone_mission and self.p('online_mapping')) or self.path_recovery.active:
+            return False
+        if getattr(self, 'pivot_active', False) or now - self.started > 4. or now - self.started < .25:
+            return False
+        body = self.p('robot_radius_m')
+        step = self.geom.resolution
+        if not 0 < step <= .101 or not np.isfinite(pose).all():
+            return False
+        from haic_navigation.public_map import REGION_BOUNDS, Region
+        x0, x1, y0, y1 = REGION_BOUNDS[Region.CLIFF_COURSE]
+        reach = body + self.p('safety_margin_m') + .25
+        if x0-reach <= pose[0] <= x1+reach and y0-reach <= pose[1] <= y1+reach:
+            return False
+        x, y = self.geom.cell(pose[:2])
+        n = math.ceil(reach / step) + 1
+        if min(x,y,grid.shape[1]-x-1, grid.shape[0]-y-1) < n:
+            return False
+        window = grid[y-n:y+n+1, x-n:x+n+1]
+        ii,jj = np.nonzero((window < 0) | (window > 35))
+        if not len(ii) or np.any(window[ii,jj] < 65):
+            return False
+        # Keep the full body disk. Refine only a square rounding off the wall.
+        delta = (np.column_stack((jj-n+x,ii-n+y)) + .5 - self.geom.grid_xy(pose[:2])) * step
+        gaps = np.linalg.norm(np.maximum(np.abs(delta) - .5*step,0.),axis=1)
+        gap = float(np.min(gaps))
+        # A raster face can be slightly closer than the measured wall.
+        # Refine up to a tenth of a cell, only with both raw checks below.
+        if gap < body - min(.01,step*.10) or gap > body + .10:
+            return False
+        a = self.geom.origin_yaw
+        rot = np.array([[math.cos(a), -math.sin(a)],[math.sin(a),math.cos(a)]])
+        direction = -(rot @ delta[np.argmin(gaps)])
+        direction /= np.linalg.norm(direction)
+        close = gaps < body + .18
+        if np.any((delta[close] @ rot.T) @ direction >= -body*.75):
+            return False
+        # The full normal footprint must fit at the end of this short translation.
+        end = delta - .22 * (direction @ rot)
+        if np.min(np.linalg.norm(np.maximum(np.abs(end)-step*.5,0.),axis=1)) <= body + self.p('safety_margin_m'):
+            return False
+        dt = max(0.,min(.2,now-self.last_tick))
+        prev = math.hypot(self.last_command[0],self.last_vy)
+        # The gait phase signal is disabled below 0.10 m/s.
+        speed = min(.12, self.p('max_vx'), prev + self.p('max_accel') * dt)
+        if speed <= 0 or speed+speed**2/(2*self.p('max_accel')) > .20:
+            return False
+        angle = math.atan2(direction[1],direction[0])
+        for key in ('cloud','scan'):
+            obs = self.observations.get(key,())
+            if len(obs) < 5 or obs[3] or not 0 <= now - obs[1] <= .35:
+                return False
+            points = obs[4]
+            if len(points) < 2 or not np.isfinite(points).all():
+                return False
+            near = points - pose[:2]
+            near = near[np.einsum('ij,ij->i',near,near) <= (body+.14)**2]
+            if len(near)<2 or np.any(near @ direction >= -body*.75) or np.min(np.linalg.norm(near,axis=1))>gap+step:
+                return False
+            if swept_collision(points, (pose[0],pose[1],angle), speed, 0.,
+                               body+.005, deceleration=self.p('max_accel')):
+                return False
+        self.path, self.free, self.map_dirty = [], None, True
+        self.next_plan_at = self.last_tick = now
+        self.command(speed*math.cos(angle-pose[2]),0.,speed*math.sin(angle-pose[2]))
+        self.reason = 'CLEARING_START'
+        return True
+
     def _refresh_path(self, pose, now):
         recovery = self.path_recovery
         failure = recovery.update(pose[:2], now)
         if failure:
             self.finish('FAILED', failure)
             return False
+        radius = self._clearance(pose, self.cone_mission, getattr(self, 'goal', None))
+        if radius != getattr(self, 'plan_clearance', radius):
+            self.map_dirty = True
+            self.next_plan_at = now
         if not self.map_dirty and self.path:
             return True
         if now < self.next_plan_at:
             return False
         grid = self._planning_grid()
-        radius = self.p('robot_radius_m') + self.p('safety_margin_m')
-        gx, gy = self.geom.cell(self.goal)
+        route_goal = self._route_goal()
+        self.plan_clearance = radius
+        gx, gy = self.geom.cell(route_goal)
         if (
             0 <= gy < grid.shape[0]
             and 0 <= gx < grid.shape[1]
@@ -750,15 +967,17 @@ class Navigator(Node):
         planner = plan_observed_path if self.p('online_mapping') else plan_path
         normal_path, free, error = None, None, None
         try:
-            normal_path, free = planner(grid, self.geom, pose[:2], self.goal, radius)
+            normal_path, free = planner(grid, self.geom, pose[:2], route_goal, radius)
         except ValueError as exc:
             error = str(exc)
+            if error == "WAIT_OBSERVED_START_FOOTPRINT" and self._clear_start(pose, now, grid):
+                return False
 
         # A complete safe route can resume even while stationary. A partial
         # exploration path must not interrupt an established wall-following step.
         complete = (
             normal_path is not None
-            and np.linalg.norm(normal_path[-1] - self.goal) < 1e-6
+            and np.linalg.norm(normal_path[-1] - route_goal) < 1e-6
         )
         can_leave_wall = recovery.active and complete
         use_normal = normal_path is not None and (
@@ -783,7 +1002,7 @@ class Navigator(Node):
                     raise ValueError(error)
                 recovery.begin(pose[:2], now)
                 path, free = wall_follow_path(
-                    grid, self.geom, pose[:2], self.goal, radius, recovery
+                    grid, self.geom, pose[:2], route_goal, radius, recovery
                 )
                 reason = 'WALL_RECOVERY'
             except ValueError as exc:
@@ -811,15 +1030,64 @@ class Navigator(Node):
         self.publish_path()
         return True
 
+    def _pivot_distance(self, now, speed, spin):
+        """Brake before moving an in-place camera pivot. Never shift a travel goal."""
+        xy = self.last_pose[:2]
+        if np.linalg.norm(xy - self.goal) > 0.50 + 1e-9:
+            self.finish('FAILED', 'PIVOT_OUTSIDE_OBSERVATION_AREA')
+            return None
+        distance = float(np.linalg.norm(xy - self.pivot_anchor))
+        if not self.pivot_braking and distance <= self.arrival_radius:
+            return distance
+        self.pivot_braking = True
+        if speed > 0.03 or abs(spin) > 0.05:
+            self.pivot_stable_since = None
+        elif self.pivot_stable_since is None:
+            self.pivot_stable_since = now
+        if self.pivot_stable_since is None or now - self.pivot_stable_since < 0.30:
+            self.command(0., 0.)
+            self.reason = 'BRAKING_AT_PIVOT'
+            self.arrival.update(now, math.inf, speed, spin)
+            return None
+        self.pivot_anchor = xy.copy()
+        self.pivot_stable_since = None
+        self.pivot_braking = False
+        return 0.0
+
     def _settle_at_goal(self, distance, now):
         odom = self.inputs['odom'][0]
         v = odom.twist.twist.linear
         w = odom.twist.twist.angular
-        if distance <= self.p('goal_tolerance_m'):
+        if self.cone_mission and getattr(self, 'pivot_active', False):
+            distance = self._pivot_distance(now, math.hypot(v.x, v.y), w.z)
+            if distance is None:
+                return True
+        if distance <= getattr(self, 'arrival_radius', self.p('goal_tolerance_m')):
             if self.goal_yaw is not None:
                 error = wrap_angle(self.goal_yaw - self.last_pose[2])
-                if abs(error) > self.p('goal_yaw_tolerance_rad'):
+                tolerance = self.p('goal_yaw_tolerance_rad')
+                # A single over-threshold IMU sample should not reverse a
+                # settling turn. Keep the original success gate and hold time.
+                if self.cone_mission:
+                    if abs(error) <= tolerance:
+                        if self.heading_ok_at == -math.inf:
+                            self.heading_restarts += 1
+                            if self.heading_restarts >= 2:
+                                self.turn_brake_until = now + 0.65
+                        self.heading_ok_at = now
+                    elif ((abs(error) <= tolerance * 1.20
+                           and now - self.heading_ok_at <= 0.20)
+                          or now < self.turn_brake_until):
+                        self.command(0.0, 0.0)
+                        self.arrival.update(now, math.inf, math.hypot(v.x, v.y), w.z)
+                        self.reason = 'SETTLING_AT_GOAL'
+                        return True
+                    else:
+                        self.heading_ok_at = -math.inf
+                if abs(error) > tolerance:
                     self.arrival.update(now, math.inf, math.hypot(v.x, v.y), w.z)
+                    if self.cone_mission and getattr(self, 'pivot_anchor', None) is not None:
+                        self.pivot_active = True
                     self.reason = 'ALIGNING_AT_GOAL'
                     desired = (
                         0.0,
@@ -834,20 +1102,33 @@ class Navigator(Node):
             if self.arrival.update(now, distance, math.hypot(v.x, v.y), w.z):
                 self.finish('SUCCEEDED', 'POSITION_AND_STOP_CONFIRMED')
             return True
+        self.heading_ok_at = -math.inf
         self.arrival.update(now, distance, math.hypot(v.x, v.y), w.z)
         return False
 
     def _advance_waypoint(self, pose, distance, now):
         if distance < self.best_distance - 0.03:
             self.best_distance, self.last_progress = distance, now
-        # Distance-to-goal can temporarily increase on a detour; waypoint progress
-        # also refreshes the watchdog, below.
-        while (
-            self.path_index < len(self.path) - 1
-            and np.linalg.norm(self.path[self.path_index] - pose[:2]) < 0.15
-        ):
+        # A fresh plan always begins at the robot. Removing that point
+        # is not evidence of motion. A real detour can still make progress.
+        mark = getattr(self, 'progress_pose', None)
+        if mark is None or np.linalg.norm(pose[:2] - mark) > 0.10:
+            self.progress_pose = pose[:2].copy()
+            if mark is not None:
+                self.last_progress = now
+        while self.path_index < len(self.path) - 1:
+            gap = np.linalg.norm(self.path[self.path_index] - pose[:2])
+            if gap >= 0.15:
+                break
+            # A short corner may be the only safe path around a jamb.
+            nxt = self.path[self.path_index + 1]
+            if not segment_free(self.free, self.geom, pose[:2], nxt):
+                if gap < 1e-6:
+                    self.path_recovery.invalidate(now)
+                    self._request_replan('PATH_SEGMENT_BLOCKED', now)
+                    return None
+                break
             self.path_index += 1
-            self.last_progress = now
             self.waypoint_best = None
         waypoint = self.path[self.path_index]
         waypoint_distance = float(np.linalg.norm(waypoint - pose[:2]))
@@ -857,7 +1138,9 @@ class Navigator(Node):
             and waypoint_distance < self.path_recovery.target_tolerance_m
         ):
             self.map_dirty = True
-        if self.waypoint_best is None or waypoint_distance < self.waypoint_best - 0.03:
+        if self.waypoint_best is None:
+            self.waypoint_best = waypoint_distance
+        elif waypoint_distance < self.waypoint_best - 0.03:
             self.waypoint_best, self.last_progress = waypoint_distance, now
         if now - self.last_progress > self.p('stall_timeout_sec'):
             self.finish('FAILED', 'NO_PROGRESS')
@@ -869,20 +1152,100 @@ class Navigator(Node):
         return waypoint
 
     def _follow_waypoint(self, pose, waypoint, now):
+        crossing = None
+        if self.p('online_mapping') and not self.path_recovery.active:
+            from haic_navigation.cone_door import crossing_target
+            crossing = crossing_target(pose, self._route_goal(), self.free, self.geom, self.observations)
+            if crossing is not None:
+                waypoint = crossing
+        delta = np.asarray(waypoint) - pose[:2]
+        error = wrap_angle(math.atan2(delta[1], delta[0]) - pose[2])
+        max_vx = self.p('max_vx')
+        if (
+            not self.path_recovery.active
+            and np.linalg.norm(delta) >= 1.2
+            and np.linalg.norm(self.goal - pose[:2]) >= 1.2
+            and abs(error) <= 0.15
+        ):
+            max_vx = self.p('straight_cruise_vx')
         desired = waypoint_command(
             pose,
             waypoint,
-            self.goal,
-            self.p('max_vx'),
+            self._route_goal(),
+            max_vx,
             self.p('max_wz'),
             min_vx=min(0.11, self.p('max_vx')),
         )
-        if self.path_recovery.active:
-            direction = np.asarray(waypoint) - pose[:2]
-            error = wrap_angle(math.atan2(direction[1], direction[0]) - pose[2])
-            if abs(error) > self.path_recovery.align_tolerance_rad:
-                desired = (0.0, desired[1])
+        if (crossing is None and abs(error) > 1.05
+                and self._leaving_wall(pose, delta)):
+            self._cross_tight(pose, error, now, turn_away=False)
+            return
+        if crossing is not None:
+            # The learned gait's first turn and first lateral step drift in
+            # opposite directions. Pick the one that goes toward the opening.
+            normal = self.p('robot_radius_m') + self.p('safety_margin_m')
+            narrow = self.cone_mission and self.plan_clearance < normal
+            axis = self._route_goal() - np.asarray(crossing)
+            right = axis[1] * delta[0] - axis[0] * delta[1]
+            if narrow and right > 0 and abs(error) < 1.05:
+                self._cross_tight(pose, error, now)
+                return
+            if abs(error) > 0.23:
+                vx = min(desired[0], 0.11) if narrow and abs(error) < 0.55 else 0.0
+                desired = (vx, desired[1])
+        if self.path_recovery.active and abs(error) > self.path_recovery.align_tolerance_rad:
+            desired = (0.0, desired[1])
         self._send_motion(desired, pose, now)
+
+    def _leaving_wall(self, pose, delta):
+        """Translate before turning only along an observed route away from a wall."""
+        if not self.cone_mission or self.path_recovery.active:
+            return False
+        normal = self.p('robot_radius_m') + self.p('safety_margin_m')
+        distance = float(np.linalg.norm(delta))
+        if self.plan_clearance >= normal or distance < .25:
+            return False
+        direction = delta / distance
+        if not segment_free(self.free, self.geom, pose[:2], pose[:2] + direction * .24):
+            return False
+        observed = False
+        for key in ('scan', 'cloud'):
+            points, _ = self._collision_sample(key, True)
+            if not len(points):
+                continue
+            disp = points - pose[:2]
+            near = disp[np.einsum('ij,ij->i', disp, disp) <= normal ** 2]
+            if len(near):
+                if np.any(near @ direction >= -.10):
+                    return False
+                observed = True
+        return observed
+
+    def _cross_tight(self, pose, error, now, turn_away=True):
+        """Translate toward the checked opening without turning into the jamb."""
+        dt = max(0.0, min(now - self.last_tick, 0.2))
+        self.last_tick = now
+        speed = min(0.12, self.p('max_vx'))
+        command = np.array([math.cos(error), math.sin(error)]) * speed
+        prev = np.array([self.last_command[0], getattr(self, 'last_vy', 0.)])
+        command = prev + np.clip(command - prev, -self.p('max_accel') * dt,
+                                 self.p('max_accel') * dt)
+        speed = float(np.linalg.norm(command))
+        angle = pose[2] + math.atan2(command[1], command[0])
+        stop = speed + speed * speed / (2 * self.p('max_accel'))
+        aim = pose[:2] + stop * np.array([math.cos(angle), math.sin(angle)])
+        if not segment_free(self.free, self.geom, pose[:2], aim):
+            self._request_replan('PATH_SEGMENT_BLOCKED', now)
+            return
+        # Once the first step has landed, avoid walking broadside if
+        # heading drift would turn the centerward command into a pure slide.
+        limit = self.p('max_angular_accel') * dt
+        turn = 0.
+        if turn_away and speed >= 0.08 and abs(error) > math.pi / 4:
+            turn = math.copysign(min(0.18, self.p('max_wz')), error)
+        wz = float(np.clip(turn, self.last_command[1] - limit, self.last_command[1] + limit))
+        self._checked_motion((speed, wz), (pose[0], pose[1], angle), now,
+                             vector=command)
 
     def _send_motion(self, desired, pose, now):
         dt = max(0.0, now - self.last_tick)
@@ -894,17 +1257,19 @@ class Navigator(Node):
             self.p('max_accel'),
             self.p('max_angular_accel'),
         )
-        radius = self.p('robot_radius_m') + self.p('safety_margin_m') + 0.075
-        collision = any(
-            swept_collision(
-                self.observations[key][0],
-                pose,
-                *command,
-                radius,
-                deceleration=self.p('max_accel'),
-            )
-            for key in ('scan', 'cloud')
-        )
+        self._checked_motion(command, pose, now)
+
+    def _checked_motion(self, command, pose, now, vector=None):
+        base = self._clearance(pose, self.cone_mission, getattr(self, 'goal', None))
+        normal = self.p('robot_radius_m') + self.p('safety_margin_m')
+        narrow = base < normal
+        collision = False
+        for key in ('scan', 'cloud'):
+            points, pad = self._collision_sample(key, narrow)
+            if swept_collision(points, pose, *command, base + pad,
+                               deceleration=self.p('max_accel')):
+                collision = True
+                break
         if collision:
             self.command(0.0, 0.0)
             self.reason = 'LIVE_OBSTACLE_STOP'
@@ -927,7 +1292,10 @@ class Navigator(Node):
             self.reason = (
                 'WALL_RECOVERY' if self.path_recovery.active else 'FOLLOWING_PATH'
             )
-        self.command(*command)
+        if vector is None:
+            self.command(*command)
+        else:
+            self.command(vector[0], command[1], vector[1])
 
     def wall_tick(self):
         if self.state == 'ACTIVE':

@@ -74,3 +74,13 @@ python src/custom/practice/checks/run_checks.py
 
 최초 시작 위치 가정, 리스폰과 SLAM 세션 제한, 문 관측 보정 및 TF 지연 처리 조건은
 상세 안내를 따른다. 구조 정리는 해당 알고리즘이나 대회 정책 학습 요구를 변경하지 않는다.
+
+## Planner
+
+Write one English paragraph in the order you want the robot to act. Use the announced waypoint and cone color. Do not write mission numbers.
+
+> Walk to the point (15.5, 18.0). Stop in front of the blue cone. Cross the cliff course. Identify the rooms and deliver the pencil to the classroom. Use the Panda arm to place the wooden pencil into its holder. Kick the soccer ball into the goal.
+
+Edit the example with [the offline prompt form](../../docs/prompt.html). The planner returns an ordered list. Mission 1 takes world coordinates, Mission 2 takes one color, and Mission 4 can take a room visit order. Room identification and delivery run together.
+
+From `src/`, run `python main.py --llm-web`. The planner uses the team's `gpu-team14` SSH profile and the pinned server host key to reach Ollama on port 11446. The default model is `qwen3.5:4b`. The service and local model must already be available. Set `HAIC_PLANNER_URL` only for an existing loopback forward.
