@@ -32,7 +32,7 @@ from tf2_ros import Buffer, TransformException, TransformListener
 from haic_sensors.core import quaternion_matrix, read_xyz
 from .ros_helpers import stamp_seconds
 from .geometry import wrap_angle
-from .configuration import NAVIGATION_DEFAULTS, online_localization_source
+from .configuration import MAX_FORWARD_SPEED_MPS, NAVIGATION_DEFAULTS, online_localization_source
 from .ground import floor_height
 from .recovery import RecoveryGate
 from .path_recovery import PathRecovery, observed_obstacle_grid, wall_follow_path
@@ -79,6 +79,7 @@ class Navigator(Node):
         self.goal_id = None
         self.goal = None
         self.goal_yaw = None
+        self.goal_max_vx = None
         self.goal_epoch = None
         self.started = None
         self.path = []
@@ -369,7 +370,7 @@ class Navigator(Node):
         if (
             not 0.1 <= self.p('robot_radius_m') <= 2
             or not 0 <= self.p('safety_margin_m') <= 1
-            or not 0 < self.p('max_vx') <= 0.18
+            or not 0 < self.p('max_vx') <= MAX_FORWARD_SPEED_MPS
             or not 0 < self.p('max_wz') <= 0.35
             or not self.p('goal_tolerance_m') <= 0.3
             or not self.p('settle_sec') >= 0.5
@@ -531,6 +532,12 @@ class Navigator(Node):
                 type(yaw) not in (int, float) or not math.isfinite(yaw)
             ):
                 raise ValueError('GOAL_YAW_MUST_BE_FINITE_RADIANS')
+            max_vx = goal.get('max_vx')
+            if 'max_vx' in goal and (
+                type(max_vx) not in (int, float) or not math.isfinite(max_vx)
+                or not 0 < max_vx <= MAX_FORWARD_SPEED_MPS
+            ):
+                raise ValueError('GOAL_MAX_VX_OUT_OF_RANGE')
             current = self.pose()
             planner = plan_observed_path if self.p('online_mapping') else plan_path
             try:
@@ -557,6 +564,7 @@ class Navigator(Node):
         self.client_hold_since = self.pose_lost_wall = None
         self.goal_id, self.goal = ident, target
         self.goal_yaw = None if yaw is None else wrap_angle(yaw)
+        self.goal_max_vx = max_vx
         self.health_lost_wall = None
         self.goal_epoch = self.odometry_status.get('epoch')
         self.path, self.free, self.path_index = path, free, 0
@@ -869,13 +877,18 @@ class Navigator(Node):
         return waypoint
 
     def _follow_waypoint(self, pose, waypoint, now):
+        speed_limit = self.p('max_vx') if self.goal_max_vx is None else self.goal_max_vx
+        if speed_limit > self.p('max_vx'):
+            remaining = np.linalg.norm(self.goal - pose[:2])
+            braking_distance = max(0., remaining - self.p('goal_tolerance_m') / 2.)
+            speed_limit = min(speed_limit, math.sqrt(2. * self.p('max_accel') * braking_distance))
         desired = waypoint_command(
             pose,
             waypoint,
             self.goal,
-            self.p('max_vx'),
+            speed_limit,
             self.p('max_wz'),
-            min_vx=min(0.11, self.p('max_vx')),
+            min_vx=min(0.11, speed_limit),
         )
         if self.path_recovery.active:
             direction = np.asarray(waypoint) - pose[:2]

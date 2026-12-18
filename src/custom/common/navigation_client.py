@@ -283,6 +283,10 @@ class NavigationClient:
                 }
             )
         )
+        if self._requested_max_vx is not None:
+            payload = json.loads(request.data)
+            payload['max_vx'] = self._requested_max_vx
+            request.data = json.dumps(payload)
         if self._requested_yaw is not None:
             transform = self.node._tf().lookup_transform(
                 'map', 'world', self._ros_time()
@@ -336,18 +340,21 @@ class NavigationClient:
                     )
             elif acked:
                 raise RuntimeError('navigation ownership changed to a different goal')
-            healthy = (
-                self._fresh('localization')
-                and self._fresh('alignment', sim_limit=3.0)
-                and self._fresh('odometry')
-                and self._fresh('navigation')
-            )
-            if not healthy:
+            unavailable = [name for name, sim_limit in (
+                ('localization', None), ('alignment', 3.0), ('odometry', None), ('navigation', None)
+            ) if not self._fresh(name, sim_limit=sim_limit)]
+            if unavailable:
                 now = time.monotonic()
                 settled_since = None
                 if unavailable_since is None:
                     unavailable_since = now
-                    self.node.log('[navigation] localization temporarily unavailable; holding goal')
+                    diagnostics = []
+                    for name in unavailable:
+                        status, _ = self._state(name)
+                        reason = status.get('health') or status.get('state', 'NO_STATUS')
+                        diagnostics.append(f'{name}={reason}')
+                    self.node.log('[navigation] localization temporarily unavailable; holding goal '
+                                  '(' + ', '.join(diagnostics) + ')')
                 if not holding or now - last_hold_publish >= 0.25:
                     self._set_hold(goal_id, True)
                     last_hold_publish = now
@@ -360,7 +367,8 @@ class NavigationClient:
                 continue
             if holding:
                 self._set_hold(goal_id, False)
-                self.node.log('[navigation] localization recovered; resuming the same goal')
+                self.node.log('[navigation] localization recovered; resuming the same goal '
+                              f'after {time.monotonic() - unavailable_since:.3f} s')
                 holding = False
             unavailable_since = None
             if nav.get('id') == goal_id and nav.get('state') == 'SUCCEEDED':
@@ -598,20 +606,21 @@ class NavigationClient:
         with self._state_lock:
             self._last_result = None
 
-    def go_to(self, x, y, yaw=None, timeout=None) -> NavigationResult:
-        """Move directly to a coordinate; no semantic room routing."""
+    def go_to(self, x, y, yaw=None, timeout=None, *, max_vx=None) -> NavigationResult:
+        """Move directly to a coordinate with an optional goal-specific forward speed cap."""
         gx, gy = finite_goal([x, y])
         deadline = self._navigation_deadline(yaw, timeout)
         self._begin_request()
         try:
-            return self._go_to_point(gx, gy, yaw, deadline)
+            return self._go_to_point(gx, gy, yaw, deadline, max_vx=max_vx)
         finally:
             self._move_lock.release()
 
-    def _go_to_point(self, gx, gy, yaw, deadline, allow_respawn_retry=True):
+    def _go_to_point(self, gx, gy, yaw, deadline, allow_respawn_retry=True, *, max_vx=None):
         goal_id = goal_map = epoch = map_id = None
         result = None
         self._requested_yaw = yaw
+        self._requested_max_vx = max_vx
         with self._state_lock:
             self._last_result = None
         try:

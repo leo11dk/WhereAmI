@@ -86,7 +86,8 @@ class ControlTests(unittest.TestCase):
     def test_speed_reduces_near_goal(self):
         far=waypoint_command([0,0,0],[2,0],[2,0])[0]
         near=waypoint_command([0,0,0],[.25,0],[.25,0])[0]
-        self.assertLess(near,far);self.assertLessEqual(far,.15)
+        self.assertLess(near, far)
+        self.assertAlmostEqual(far, .18)
 
     def test_acceleration_and_angular_acceleration_limits(self):
         v,w=limit_command((0.,0.),(.15,.35),.1)

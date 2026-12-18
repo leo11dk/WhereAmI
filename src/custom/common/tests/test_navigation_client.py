@@ -147,8 +147,9 @@ class MissionProtocolTests(unittest.TestCase):
 
     def test_transient_localization_gap_holds_then_resumes_same_goal(self):
         client = self.driving_client()
-        result = client.go_to(16, 12, timeout=10)
+        result = client.go_to(16, 12, timeout=10, max_vx=0.6)
         self.assertTrue(result.succeeded)
+        self.assertEqual(client.goals[0]['max_vx'], 0.6)
         self.assertEqual(len(client.goals), 1)
         self.assertTrue(any(m['hold'] for m in client.holds))
         self.assertFalse(client.holds[-1]['hold'])

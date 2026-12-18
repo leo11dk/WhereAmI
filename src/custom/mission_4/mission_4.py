@@ -226,6 +226,7 @@ class Mission4(Mission):
                 *waypoint.xy,
                 yaw=0.0 if index == len(route) - 1 else None,
                 timeout=goal_timeout,
+                max_vx=0.60,
                 **session_option,
             )
             if not result.succeeded:

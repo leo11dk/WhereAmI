@@ -5,6 +5,9 @@ import math
 from pathlib import Path
 
 
+MAX_FORWARD_SPEED_MPS = 0.60
+
+
 NAVIGATION_DEFAULTS = dict(
     online_mapping=False,
     use_slam_toolbox=False,

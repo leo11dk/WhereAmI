@@ -11,7 +11,7 @@ import time
 from unittest.mock import patch
 
 import numpy as np
-from haic_navigation.configuration import online_localization_source
+from haic_navigation.configuration import MAX_FORWARD_SPEED_MPS, online_localization_source
 from haic_navigation.recovery import RecoveryGate
 from haic_navigation.path_recovery import (
     PathRecovery, observed_obstacle_grid, wall_follow_path,
@@ -35,6 +35,7 @@ namespace = {
     'stamp_seconds': stamp_seconds,
     'wrap_angle': wrap_angle,
     'online_localization_source': online_localization_source,
+    'MAX_FORWARD_SPEED_MPS': MAX_FORWARD_SPEED_MPS,
     'PathRecovery': PathRecovery,
     'observed_obstacle_grid': observed_obstacle_grid,
     'wall_follow_path': wall_follow_path,
@@ -116,6 +117,13 @@ class NavigationProtocolTests(unittest.TestCase):
                 self.node.completed.clear()
                 self.node.accept_goal(invalid)
                 self.assertEqual(self.node.responses[-1]['state'], 'FAILED')
+
+    def test_unsafe_goal_speed_is_rejected_before_motion(self):
+        for speed in (True, 0., -0.2, 0.61, float('nan')):
+            with self.subTest(speed=speed):
+                self.node.completed.clear()
+                self.node.accept_goal(self.goal(max_vx=speed))
+                self.assertEqual(self.node.responses[-1]['reason'], 'GOAL_MAX_VX_OUT_OF_RANGE')
 
     def test_malformed_cancel_does_not_crash_callback(self):
         for ident in (None, [], {}, 3, ' '):
