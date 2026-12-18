@@ -410,26 +410,75 @@ def approach_entrance(navigation, entrance, context):
 class Mission3(Mission):
     MISSION = 3
 
+    def _wait_for_reset(self, navigation, before, old_epoch, since):
+        """Keep a late fall from resetting the next mission mid-stride."""
+        start = self.get_clock().now().nanoseconds
+        deadline = time.monotonic() + 16.
+        # A lost scan is not a fall. The simulator waits five simulated seconds.
+        while self.context.ok() and navigation._respawn_count() == before:
+            if (self.get_clock().now().nanoseconds - start >= 8_000_000_000
+                    or time.monotonic() >= deadline):
+                return "no respawn observed"
+            time.sleep(CONTROL_INTERVAL)
+
+        # The event and the new odometry session may arrive in either order.
+        deadline = time.monotonic() + 45.
+        count = navigation._respawn_count()
+        while self.context.ok() and time.monotonic() < deadline:
+            observed = navigation._respawn_count()
+            if observed != count:
+                # Match the newest event even if odometry was delivered first.
+                count = observed
+                since = self.get_clock().now().nanoseconds * 1e-9 - 1.
+            status, _ = navigation._state("odometry")
+            pose = navigation.get_position()
+            reset_at = status.get("epoch_start_sim_sec")
+            if (count > before and pose.valid and pose.map_id and pose.epoch
+                    and type(reset_at) in (int, float) and math.isfinite(reset_at)
+                    and since <= reset_at
+                    and pose.epoch != old_epoch and status.get("ready") is True
+                    and status.get("epoch") == pose.epoch
+                    and status.get("epoch_reason") == "RESPAWN_NEW_ODOM_EPOCH"
+                    and count == navigation._respawn_count()):
+                return "respawn confirmed, new position ready"
+            time.sleep(CONTROL_INTERVAL)
+        return "reset wait interrupted" if not self.context.ok() else "position recovery timed out"
+
     def run(self):
         entrance = get_landmark(LandmarkId.CLIFF_ENTRANCE)
         exit_door = get_landmark(LandmarkId.CLIFF_EXIT)
         self.begin_mission(3)
         self.stop()
         navigation = NavigationClient(self)
+        since = self.get_clock().now().nanoseconds * 1e-9
+        before = navigation._respawn_count()
+        entry_epoch = None
         course = LidarCourse(self, navigation)
         try:
             result = approach_entrance(navigation, entrance, self.context)
             if not result.succeeded:
-                return MissionResult(3, FAIL, result.reason)
+                raise RuntimeError(result.reason)
+            before_entry = navigation._respawn_count()
             position = navigation.get_position()
             if (not position.valid or position.x < entrance.x + .30
                     or abs(position.y - entrance.y) > .24):
-                return MissionResult(3, FAIL, "course_entrance_pose_not_confirmed")
+                raise RuntimeError("course_entrance_pose_not_confirmed")
+            # Approach navigation can already have recovered from an earlier reset.
+            before = before_entry
+            entry_epoch = position.epoch
             course.anchor(position)
             course.traverse(entrance, exit_door)
+            if navigation._respawn_count() != before:
+                raise RuntimeError("course_interrupted_by_respawn")
             return MissionResult(3, DONE, "walked_through_cliff_course")
         except (RuntimeError, TimeoutError, ValueError, OSError) as error:
+            self.stop()
             self.log(f"[mission 3 walk] {error}")
+            if self.context.ok() and (entry_epoch is not None
+                                      or navigation._respawn_count() > before
+                                      or not navigation.get_position().valid):
+                outcome = self._wait_for_reset(navigation, before, entry_epoch, since)
+                self.log(f"[mission 3 walk] {outcome}")
             return MissionResult(3, FAIL, str(error))
         finally:
             self.stop()
