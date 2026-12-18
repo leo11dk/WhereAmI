@@ -450,7 +450,7 @@ class Navigator(Node):
             payload.update(
                 {
                     k: override[k]
-                    for k in ('id', 'state', 'reason', 'goal_xy')
+                    for k in ('id', 'state', 'reason', 'goal_xy', 'settled_pivot_xy')
                     if k in override
                 }
             )
@@ -468,6 +468,12 @@ class Navigator(Node):
                 payload['distance_m'] = float(
                     np.linalg.norm(self.goal - self.last_pose[:2])
                 )
+        # Only an accepted in-room stationary turn may finish at a shifted pivot.
+        if (override is None and self.state == 'SUCCEEDED'
+                and self.reason == 'POSITION_AND_STOP_CONFIRMED'
+                and getattr(self, 'pivot_anchor', None) is not None and self.cone_mission
+                and self.last_pose is not None):
+            payload['settled_pivot_xy'] = self.last_pose[:2].tolist()
         payload['observed_floor_z_m'] = self.observed_floor
         payload['floor_map_z_m'] = self.floor_map_z
         payload['floor_stamp_sim_sec'] = self.floor_stamp

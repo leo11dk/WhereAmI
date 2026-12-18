@@ -269,6 +269,28 @@ class NavigationClient:
             'id': goal_id, 'hold': hold, 'reason': 'WAIT_FRESH_LOCALIZATION',
         })))
 
+    @staticmethod
+    def _arrival_confirmed(nav, pose, target, yaw, epoch, map_id, tolerance):
+        if pose is None or len(pose) < 2 or not all(math.isfinite(v) for v in pose):
+            return False
+        if 'settled_pivot_xy' not in nav:
+            return math.dist(pose[:2], target) <= tolerance
+        # A stopped pan is bound to the original request and the same map.
+        # Its current pose must agree with the controller's measured stop.
+        if (yaw is None or len(pose) < 3 or nav.get('reason') != 'POSITION_AND_STOP_CONFIRMED'
+                or nav.get('epoch') != epoch or nav.get('map_id') != map_id):
+            return False
+        try:
+            pivot = finite_goal(nav['settled_pivot_xy'])
+            requested = finite_goal(nav.get('goal_xy'))
+        except ValueError:
+            return False
+        return (math.dist(requested, target) < 1e-6
+                and math.dist(pivot, target) <= 0.50
+                and math.dist(pose[:2], target) <= 0.50
+                and math.dist(pose[:2], pivot) <= tolerance
+                and abs(math.remainder(pose[2] - yaw, 2 * math.pi)) <= 0.12)
+
     def _drive(self, goal_id, goal_map, epoch, respawn_count, deadline):
         map_id = self._state('localization')[0].get('map_id')
         request = self._String(
@@ -283,7 +305,8 @@ class NavigationClient:
                 }
             )
         )
-        if getattr(self.node, 'MISSION', None) == 2:
+        cone = getattr(self.node, 'MISSION', None) == 2
+        if cone:
             payload = json.loads(request.data)
             payload['cone_mission'] = True
             request.data = json.dumps(payload)
@@ -301,7 +324,10 @@ class NavigationClient:
                 math.cos(self._requested_yaw + yaw_offset),
             )
             request.data = json.dumps(payload)
+        map_yaw = payload['yaw'] if self._requested_yaw is not None else None
         sent_at = time.monotonic()
+        terminal_at = None
+        report_at = sent_at + 10.0
         last_publish = -math.inf
         acked = False
         settled_since = None
@@ -320,6 +346,10 @@ class NavigationClient:
             odometry_epoch = self._state('odometry')[0].get('epoch')
             if (self._state('localization')[0].get('epoch') != epoch
                     or (odometry_epoch is not None and odometry_epoch != epoch)):
+                if cone:
+                    self.node.log(f"[navigation] epoch {epoch} -> odom={odometry_epoch} "
+                                  f"localization={self._state('localization')[0].get('epoch')} "
+                                  f"reason={self._state('odometry')[0].get('epoch_reason')}")
                 raise RuntimeError('odometry epoch changed')
             if (
                 self._state('localization')[0].get('map_id') != map_id
@@ -369,9 +399,24 @@ class NavigationClient:
             unavailable_since = None
             if nav.get('id') == goal_id and nav.get('state') == 'SUCCEEDED':
                 pose = self.node.pose(timeout=0.05)
-                if pose is None or math.hypot(
-                    pose[0] - goal_map[0], pose[1] - goal_map[1]
-                ) > float(self.node.get_parameter('arrival_tolerance_m').value):
+                tolerance = float(self.node.get_parameter('arrival_tolerance_m').value)
+                if cone:
+                    confirmed = self._arrival_confirmed(
+                        nav, pose, goal_map, map_yaw, epoch, map_id, tolerance
+                    )
+                    if terminal_at is None:
+                        terminal_at = time.monotonic()
+                        self.node.log(f"[navigation] stopped target={goal_map} pose={pose} "
+                                      f"pivot={nav.get('settled_pivot_xy')} yaw={map_yaw}")
+                    if time.monotonic() - terminal_at > 3.0 + float(
+                        self.node.get_parameter('arrival_settle_sec').value
+                    ):
+                        raise TimeoutError(f'settled pose not confirmed: target={goal_map} pose={pose}')
+                else:
+                    confirmed = pose is not None and math.hypot(
+                        pose[0] - goal_map[0], pose[1] - goal_map[1]
+                    ) <= tolerance
+                if not confirmed:
                     settled_since = None
                 else:
                     if settled_since is None:
@@ -380,6 +425,10 @@ class NavigationClient:
                         self.node.get_parameter('arrival_settle_sec').value
                     ):
                         return
+            if cone and time.monotonic() >= report_at:
+                self.node.log(f"[navigation] waiting {goal_id} {nav.get('state')} "
+                              f"{nav.get('reason')} target={goal_map} pose={nav.get('pose_xy')}")
+                report_at = time.monotonic() + 10.0
             if not acked and time.monotonic() - last_publish >= 1.0:
                 self._goal_pub.publish(request)
                 last_publish = time.monotonic()
