@@ -283,6 +283,10 @@ class NavigationClient:
                 }
             )
         )
+        if getattr(self.node, 'MISSION', None) == 2:
+            payload = json.loads(request.data)
+            payload['cone_mission'] = True
+            request.data = json.dumps(payload)
         if self._requested_yaw is not None:
             transform = self.node._tf().lookup_transform(
                 'map', 'world', self._ros_time()

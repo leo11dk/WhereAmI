@@ -40,7 +40,10 @@ class EntryTests(TestCase):
         def go(x, y, yaw, timeout, observation_session):
             self.assertEqual(observation_session, ('e', 'map'))
             calls.append((x, y))
-            pose.x, pose.y, pose.yaw = x, y, yaw
+            if yaw is None and (pose.x, pose.y) != (x, y):
+                from math import atan2
+                yaw = atan2(y - pose.y, x - pose.x)
+            pose.x, pose.y, pose.yaw = x, y, yaw if yaw is not None else pose.yaw
             if change_map:
                 pose.map_id = 'new'
             return NS(succeeded=True, epoch='e', map_id='map')

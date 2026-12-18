@@ -1,0 +1,142 @@
+"""Transition invariants. Uses real navigation methods with synthetic ROS messages."""
+import math
+import runpy
+import unittest
+from types import SimpleNamespace as Obj
+from unittest.mock import patch
+
+import numpy as np
+
+from mission2_matrix import COMMON, Navigator, mission, params, planning, proto
+
+
+class TransitionTests(unittest.TestCase):
+    def setUp(self):
+        h = proto['NavigationProtocolTests']()
+        h.setUp()
+        self.node = n = h.node
+        n.p = params.get
+        n.geom = planning.GridGeometry(.10, 12.95, 18.95, 0.)
+        n.occupancy = np.full((81, 61), 5, dtype=np.int8)
+        n.observations = {key: (np.array([[16., 22.2]]),) for key in ('cloud','scan')}
+        n.pose = lambda: np.array([15.5, 22.2, 1.57])
+        n.publish_path = lambda: None
+        proto['namespace']['ArrivalGate'] = planning.ArrivalGate
+        self.events = []
+        n.command = lambda *args: self.events.append(('command',args))
+        n._send_motion = lambda desired,*args: self.events.append(('turn',desired))
+        n.finish = lambda *args: self.events.append(('done',args))
+        n.inputs['odom'] = (Obj(twist=Obj(twist=Obj(linear=Obj(x=0.,y=0.),angular=Obj(z=0.)))),)
+
+    def accept(self, cone=True, yaw=1.57, dx=0):
+        n = self.node
+        x,y,_ = n.pose()
+        n.accept_goal(dict(id='go',frame='map',cone_mission=cone,x=float(x+dx),y=float(y),yaw=yaw))
+        self.assertEqual(n.state,'ACTIVE',n.responses)
+
+    def test_margin_only_with_mission_opt_in(self):
+        n = self.node
+        self.assertAlmostEqual(n._clearance(n.pose(),False), .5)
+        self.assertAlmostEqual(n._clearance(n.pose(),True), .38)
+        n.observations['cloud']=(np.array([[15.9,22.2]]),)
+        self.assertAlmostEqual(n._clearance(n.pose(),True), .5)
+
+    def test_missing_rays_do_not_relax_margin(self):
+        n=self.node
+        n.occupancy[32,30]=100
+        n.observations={k:(np.empty((0,2)),) for k in n.observations}
+        self.assertAlmostEqual(n._clearance(n.pose(),True), .5)
+
+    def test_unobserved_cliff_and_uncertain_occupancy(self):
+        n=self.node
+        for v in (-1,48,100):
+            n.occupancy[32,27]=v
+            self.assertAlmostEqual(n._clearance(n.pose(),True),.5)
+        self.assertEqual(n._clearance(np.array([12.9,19.8,0.]),True),.5)
+
+    def test_only_camera_pivot_allows_one_step(self):
+        self.accept()
+        self.assertEqual(self.node.arrival_radius,.32)
+        self.node.last_pose=self.node.pose()
+        self.assertTrue(self.node._settle_at_goal(.26,1.))
+        self.assertFalse(self.node._settle_at_goal(.33,1.1))
+        self.assertNotIn('done',[e[0] for e in self.events])
+
+    def test_next_goal_restores_default_radius_and_yaw_gate(self):
+        self.accept()
+        self.node.state='IDLE'
+        self.node.goal_id=None
+        self.accept(cone=False)
+        self.assertEqual(self.node.arrival_radius,params['goal_tolerance_m'])
+        self.assertFalse(self.node.cone_mission)
+        self.assertEqual(self.node.heading_ok_at,-math.inf)
+
+    def test_travel_never_uses_camera_pan_tolerance(self):
+        self.accept(dx=.4)
+        self.assertAlmostEqual(self.node.arrival_radius,.2)
+
+    def test_heading_jitter_does_not_start_turn_or_create_success(self):
+        self.accept()
+        n=self.node
+        for now,error in [(1.,.09),(1.10,.11),(1.15,.09),(1.25,.115)]:
+            n.last_pose=np.array([15.5,22.2,1.57-error])
+            n._settle_at_goal(.1,now)
+        self.assertTrue(all(k=='command' and v==(0.,0.) for k,v in self.events))
+        self.assertIsNone(n.arrival.since)
+        n._settle_at_goal(.1,1.50)
+        self.assertEqual(self.events[-1][0],'turn')
+
+    def test_motion_and_sensor_loss_reset_stationary_timer(self):
+        self.accept(yaw=None)
+        n=self.node
+        n.last_pose=n.pose()
+        n._settle_at_goal(.12,0.)
+        n._stop_for_wait('WAIT_FRESH_POSE_TF')
+        n._settle_at_goal(.12,.75)
+        n.inputs['odom'][0].twist.twist.linear.x=.09
+        n._settle_at_goal(.12,2.)
+        self.assertIsNone(n.arrival.since)
+        n.inputs['odom'][0].twist.twist.linear.x=0.
+        n._settle_at_goal(.12,2.1)
+        self.assertNotIn('done',[k for k,v in self.events])
+        n._settle_at_goal(.12,3.2)
+        self.assertEqual(self.events[-1][0],'done')
+
+    def test_transport_marks_only_mission_two(self):
+        client_tests=runpy.run_path(str(COMMON/'tests/test_navigation_client.py'))
+        for m in range(1,7):
+            with self.subTest(m=m):
+                t=client_tests['MissionProtocolTests']('test_world_to_map_transform_direction')
+                t.setUp()
+                try:
+                    c=t.driving_client()
+                    c.node.MISSION=m
+                    with patch.dict(c._drive.__globals__, time=t.clock):
+                        result = c.go_to(16, 12, timeout=10)
+                    self.assertTrue(result.succeeded, result.reason)
+                    self.assertEqual(c.goals[0].get('cone_mission',False),m==2)
+                finally:
+                    t.doCleanups()
+
+    def test_camera_timeout_outlier_and_reacquisition(self):
+        task=object.__new__(mission.Mission2)
+        task.log=lambda msg:None
+        task.context=Obj(ok=lambda:True)
+        for missing,expected in [(0,True),(5,True),(100,False)]:
+            now=[0.]
+            calls=[0]
+            pose=Obj(valid=True,epoch='e',map_id='m')
+            task.navigation=Obj(get_position=lambda:pose)
+            def sample(color,stamp,counts,session):
+                calls[0]+=1
+                if calls[0]<=missing:
+                    return None
+                counts['valid_frames']+=1
+                return stamp+1,np.array([20.,20.] if calls[0]==missing+1 else [15.5,24.8])
+            task._camera_observation=sample
+            with patch.object(mission,'monotonic',lambda:now[0]),patch.object(mission,'sleep',lambda dt:now.__setitem__(0,now[0]+dt)):
+                result=task._observe('blue',0,('e','m'),timeout=.5)
+            self.assertEqual(result is not None,expected)
+            if expected:
+                np.testing.assert_allclose(result,[15.5,24.8])
+            self.assertLess(now[0],1.57)

@@ -388,7 +388,10 @@ class Mission2(Mission):
                     raise RuntimeError("return to observation area unconfirmed")
                 align_in_place(reached, center, Region.CONE_ROOM.value, 0.50)
                 return center, session
-        end = leg("room", viewpoint, SEARCH_HEADINGS[0], Region.CONE_ROOM.value)
+        # Stop translation before steering the camera. Align about the measured
+        # resting pose so a lateral step cannot trigger a return to the old pivot.
+        end = leg("room", viewpoint, None, Region.CONE_ROOM.value)
+        end = align_in_place(end, viewpoint, Region.CONE_ROOM.value, 0.50)
         if region_at(end.x, end.y) != Region.CONE_ROOM.value:
             raise RuntimeError("cone room not confirmed")
         return viewpoint, session
@@ -445,7 +448,7 @@ class Mission2(Mission):
         self.log(f"[mission 2] cone ({x:.2f}, {y:.2f}); center {goal}; aim {aim}")
         start = monotonic()
         arrival = self.navigation.go_to(
-            *aim, yaw=pi / 2, timeout=110.0, observation_session=session,
+            *aim, yaw=None, timeout=110.0, observation_session=session,
         )
         self.log(f"[mission 2] cone approach {monotonic() - start:.2f}s")
         if (arrival.epoch, arrival.map_id) != session:
