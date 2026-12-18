@@ -445,7 +445,10 @@ class Mission6(Mission):
     def finish_shot(self, *, goal_xy, progress=None, shoot_when=None, stages=None):
         from dataclasses import asdict
         from .kick_alignment import StrikeObservationUnavailable
-        from .shot_window import capture_keeper, placement, uncertain_strike_track
+        from .shot_window import (
+            KeeperOpeningTimeout, capture_keeper, check_planted_shot, placement,
+            sample_planted_shot, uncertain_strike_track,
+        )
         from .tap_stance import measure_stance, stance_ok, step_back
 
         stages = {} if stages is None else stages
@@ -548,8 +551,24 @@ class Mission6(Mission):
                     )
                     emit('shot_precheck', attempt=attempt, wait_eligible=within_precheck_margin, **check)
                     if within_precheck_margin:
+                        keep_pose = self.params.get('fallback_from_planted_shot', False) and check['accepted']
+                        before_wait = sample_planted_shot(self, visual, stance_bounds) if keep_pose else None
                         emit('wait_for_shot')
-                        shot_wait = shoot_when(self)
+                        try:
+                            shot_wait = shoot_when(self)
+                        except KeeperOpeningTimeout as error:
+                            if not keep_pose:
+                                raise
+                            self.stop()
+                            after_wait = sample_planted_shot(self, visual, stance_bounds)
+                            held = check_planted_shot(before_wait, after_wait)
+                            fallback = dict(held, timing_error=str(error))
+                            stages['planted_shot_fallback'] = fallback
+                            emit('planted_shot_fallback', attempt=attempt, **fallback)
+                            if not held['accepted']:
+                                raise
+                            stages.setdefault('shot_checks', []).append(check)
+                            break
                         stages['shot_wait'] = shot_wait
                         check = settled_placement()
             except StrikeObservationUnavailable:
@@ -601,6 +620,7 @@ class Mission6(Mission):
                 'keeper_memory': True,
                 'lidar_keeper_timing': True,
                 'retry_shot_with_tap': True,
+                'fallback_from_planted_shot': True,
                 'stage_recovery': True,
                 'use_epoch_goal_hint': True,
                 'recover_repeated_tap_gap': True,

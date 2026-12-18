@@ -93,6 +93,56 @@ def placement(node, goal, *, strike=False):
                 ball_age_s=node._sensor_behaviour.status.get('ball_age'))
 
 
+def sample_planted_shot(node, visual, stance_bounds):
+    """Tie the checked strike placement to fresh proprioception in its ROS epoch."""
+    from .tap_stance import stance_ok
+
+    visual.check_epoch()
+    support = node._kick_controller.planted_shot_joints()
+    status = visual.status
+    epoch = status.get('odom', {}).get('epoch')
+    if (support is None or not epoch or epoch != visual.epoch or not status.get('root_ready')
+            or status.get('needs_reacquire') is not False):
+        return None
+    now = support['t']
+    stance = max((s for s in (visual.tap_stance, status.get('tap_stance')) if s),
+                 key=lambda s: s['time'], default=None)
+    if (not stance_ok(stance, stance_bounds or (.14, .36))
+            or not -.03 <= now - stance['time'] <= .30
+            or stance['sole_height_difference_m'] > .018):
+        return None
+    seen = status.get('ball_observed_at')
+    ball = status.get('ball_position')
+    yaw = status.get('root_yaw')
+    if (seen is None or ball is None or yaw is None
+            or not -.03 <= now - status.get('t', -math.inf) <= .50 or seen > now + .03):
+        return None
+    return dict(**support, epoch=epoch, observed_at=seen, ball_xy=tuple(ball[:2]), yaw=yaw)
+
+
+def check_planted_shot(before, after):
+    """Keep the checked pose through a bounded stationary wait unless sensors show a change."""
+    if before is None or after is None:
+        return dict(accepted=False, reason='planted_support_unavailable')
+    elapsed = after['t'] - before['t']
+    if (before['epoch'] != after['epoch'] or not 0. <= elapsed <= 35.
+            or not -.03 <= before['t'] - before['observed_at'] <= 18.
+            or after['observed_at'] < before['observed_at']):
+        return dict(accepted=False, reason='planted_shot_observation_expired', elapsed_sim_sec=elapsed)
+    joint_delta = float(np.max(np.abs(np.subtract(before['joints_rad'], after['joints_rad']))))
+    yaw_delta = abs(math.remainder(after['yaw'] - before['yaw'], 2.*math.pi))
+    newer_frame = after['observed_at'] > before['observed_at']
+    ball_delta = math.dist(before['ball_xy'], after['ball_xy']) if newer_frame else None
+    report = dict(elapsed_sim_sec=elapsed, max_joint_change_rad=joint_delta,
+                  yaw_change_deg=math.degrees(yaw_delta), ball_change_m=ball_delta,
+                  observed_at=after['observed_at'])
+    if joint_delta > .055 or yaw_delta > math.radians(6.):
+        return dict(accepted=False, reason='planted_pose_changed', **report)
+    if ball_delta is not None and ball_delta > .025:
+        return dict(accepted=False, reason='ball_position_changed', **report)
+    return dict(accepted=True, reason='planted_pose_held', **report)
+
+
 def uncertain_strike_track(status, now):
     """A fresh scan can still be registered to an old image with large drift."""
     if not status:
