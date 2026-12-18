@@ -526,7 +526,26 @@ class Navigator(Node):
             return obs[4], 0.005
         return obs[0], self._LIVE_PAD
 
-    def _clearance(self, pose, cone_mission):
+    def _near_door_goal(self, pose, target):
+        """Only a commanded approach to a published non-cliff opening."""
+        if target is None:
+            return False
+        from haic_navigation.public_map import DOOR_GEOMETRY, Region, get_landmark
+        body = self.p('robot_radius_m')
+        for door in DOOR_GEOMETRY:
+            mark = get_landmark(door.landmark)
+            if mark.region == Region.CLIFF_COURSE:
+                continue
+            x, y = mark.xy
+            if math.hypot(target[0] - x, target[1] - y) > self.geom.resolution:
+                continue
+            nx, ny = door.normal
+            dx, dy = pose[0] - x, pose[1] - y
+            return (abs(dx * nx + dy * ny) <= body + self.geom.resolution
+                    and abs(dx * ny - dy * nx) < door.width_m / 2 - body)
+        return False
+
+    def _clearance(self, pose, cone_mission, target=None):
         """Use the tight footprint only where the normal start disk won't fit.
 
         The online map is world anchored. Never relax an unknown footprint,
@@ -534,7 +553,9 @@ class Navigator(Node):
         """
         body, extra = self.p('robot_radius_m'), self.p('safety_margin_m')
         normal = body + extra
-        if not (cone_mission and self.p('online_mapping') and extra > self._TIGHT_PAD):
+        if not cone_mission and not self._near_door_goal(pose, target):
+            return normal
+        if not self.p('online_mapping') or extra <= self._TIGHT_PAD:
             return normal
         from haic_navigation.public_map import REGION_BOUNDS, Region
         x0, x1, y0, y1 = REGION_BOUNDS[Region.CLIFF_COURSE]
@@ -621,7 +642,7 @@ class Navigator(Node):
                     self.geom,
                     current[:2],
                     stages[0] if stages else target,
-                    self._clearance(current, cone_mission),
+                    self._clearance(current, cone_mission, target),
                 )
             except ValueError:
                 if not self.p('online_mapping'):
@@ -640,7 +661,7 @@ class Navigator(Node):
         self.goal_id, self.goal = ident, target
         self.cone_mission = cone_mission
         self.heading_ok_at = -math.inf
-        self.plan_clearance = self._clearance(current, cone_mission)
+        self.plan_clearance = self._clearance(current, cone_mission, target)
         self.cone_stages = stages
         self.goal_yaw = None if yaw is None else wrap_angle(yaw)
         self.health_lost_wall = None
@@ -853,7 +874,7 @@ class Navigator(Node):
         if failure:
             self.finish('FAILED', failure)
             return False
-        radius = self._clearance(pose, self.cone_mission)
+        radius = self._clearance(pose, self.cone_mission, getattr(self, 'goal', None))
         if radius != getattr(self, 'plan_clearance', radius):
             self.map_dirty = True
             self.next_plan_at = now
@@ -1153,9 +1174,9 @@ class Navigator(Node):
         self._checked_motion(command, pose, now)
 
     def _checked_motion(self, command, pose, now, vector=None):
-        base = self._clearance(pose, self.cone_mission)
+        base = self._clearance(pose, self.cone_mission, getattr(self, 'goal', None))
         normal = self.p('robot_radius_m') + self.p('safety_margin_m')
-        narrow = self.cone_mission and base < normal
+        narrow = base < normal
         collision = False
         for key in ('scan', 'cloud'):
             points, pad = self._collision_sample(key, narrow)

@@ -115,6 +115,33 @@ class TransitionTests(unittest.TestCase):
         n.observations['cloud'] = (np.array([[15.05,22.2]]),)
         self.assertFalse(n._leaving_wall(p, delta))
 
+    def test_shared_door_guard_is_limited_to_the_requested_opening(self):
+        from haic_navigation.public_map import DOOR_GEOMETRY, Region, get_landmark
+        n = self.node
+        for d in DOOR_GEOMETRY:
+            ref = get_landmark(d.landmark)
+            middle = np.array(ref.xy)
+            nx, ny = d.normal
+            for sign in (-1., 1.):
+                p = middle + .2 * sign * np.array([nx, ny])
+                self.assertEqual(n._near_door_goal(p, middle), ref.region != Region.CLIFF_COURSE)
+                self.assertFalse(n._near_door_goal(p, middle + [1., 1.]))
+                self.assertFalse(n._near_door_goal(p + np.array([ny,-nx]), middle))
+        self.assertFalse(n._near_door_goal(n.pose(), None))
+
+    def test_shared_door_uses_sensor_and_known_floor(self):
+        from haic_navigation.public_map import Region, get_entrance
+        n = self.node
+        door = get_entrance(Region.SOCCER_FIELD).xy
+        p = np.array([*door, math.pi])
+        n.geom = planning.GridGeometry(.10, door[0]-3.05, door[1]-3.05, 0.)
+        rays = np.array([[p[0], p[1]+.47]])
+        n.observations = {k:(rays, 1., 1., None, rays) for k in ('scan','cloud')}
+        self.assertAlmostEqual(n._clearance(p, False, door), .38)
+        self.assertAlmostEqual(n._clearance(p, False, p[:2]+[1.,0.]), .50)
+        n.occupancy[30, 33] = -1
+        self.assertAlmostEqual(n._clearance(p, False, door), .50)
+
     def test_missing_rays_do_not_relax_margin(self):
         n=self.node
         n.occupancy[32,30]=100
