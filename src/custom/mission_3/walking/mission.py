@@ -16,10 +16,12 @@ from haic_sensors.core import read_xyz
 from custom.common.walking.mission import WalkingMission as Mission
 from mission_api import DONE, FAIL, MissionResult
 
-from .floor_map import BANKS, EAST_LINK, WEST_LINK, FloorMap
+from .floor_map import BANKS, BANK_WIDTH, EAST_LINK, WEST_LINK, FloorMap
 
 STRAIGHT_SPEED = .45
 TURN_SPEED = .70
+# Keep 22.5 cm between the estimated centre and the nominal edge of a 1.15 m bank.
+BANK_RECOVERY_LIMIT = BANK_WIDTH / 2 - .225
 CONTROL_INTERVAL = .05
 # Interior faces of the two public end walls, each 8 cm thick.
 END_WALLS = (10.54, 20.96)
@@ -256,7 +258,7 @@ class LidarCourse:
             self.mission.stop()
         raise TimeoutError("course_turn_did_not_settle")
 
-    def walk(self, target, yaw, speed, *, lane_error=.20, side_wall=None):
+    def walk(self, target, yaw, speed, *, lane_error=.20, side_wall=None, across_bank=False):
         target = np.asarray(target)
         forward = rotation(yaw)[:, 0]
         left = rotation(yaw)[:, 1]
@@ -272,6 +274,7 @@ class LidarCourse:
         peak = 0.
         settled = None
         blocked_at = None
+        correcting_since = None
         previous_stamp = start.stamp
         speed_command = 0.
         if side_wall is not None:
@@ -289,7 +292,18 @@ class LidarCourse:
                 remaining = float(delta @ forward)
                 lateral = float(delta @ left)
                 heading = wrap(yaw - pose.yaw)
-                if remaining < -.22 or abs(lateral) > lane_error or abs(heading) > .28:
+                # The existing slow lateral feedback can recover a moderate drift.
+                # Keep the original tolerance at turns, links and the final stop.
+                if abs(lateral) <= lane_error:
+                    correcting_since = None
+                elif correcting_since is None:
+                    correcting_since = pose.stamp
+                correcting = (across_bank and remaining > .30
+                              and abs(lateral) <= BANK_RECOVERY_LIMIT
+                              and correcting_since is not None
+                              and pose.stamp - correcting_since < 3.)
+                if (remaining < -.22 or abs(heading) > .28
+                        or (abs(lateral) > lane_error and not correcting)):
                     raise RuntimeError(f"left_walking_strip ({remaining:.2f} m left, {lateral:.2f} m off)")
                 if remaining <= .065:
                     self.mission.stop()
@@ -358,7 +372,7 @@ class LidarCourse:
         self.align_room_north()
         for bank in range(5):
             link_x = WEST_LINK if bank % 2 == 0 else EAST_LINK
-            self.walk((link_x, row_y), direction, STRAIGHT_SPEED, lane_error=.18)
+            self.walk((link_x, row_y), direction, STRAIGHT_SPEED, lane_error=.18, across_bank=True)
             self.align_room_north()
             row_y = self.bank_center(bank + 1)
             self.walk((link_x, row_y), -math.pi / 2, .30, side_wall=SIDE_WALLS[link_x])
@@ -368,7 +382,7 @@ class LidarCourse:
                 yaw = math.copysign(math.pi / 2, y_error)
                 self.walk((link_x, row_y), yaw, .20, side_wall=SIDE_WALLS[link_x])
             direction = 0. if direction == math.pi else math.pi
-        self.walk((EAST_LINK, row_y), 0., STRAIGHT_SPEED)
+        self.walk((EAST_LINK, row_y), 0., STRAIGHT_SPEED, across_bank=True)
         self.walk((exit_door.x + .58, exit_door.y), 0., .22, lane_error=.22)
 
 
