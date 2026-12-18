@@ -869,6 +869,75 @@ class Navigator(Node):
     def _route_goal(self):
         return np.asarray(self.cone_stages[0]) if self.cone_stages else self.goal
 
+    def _clear_start(self, pose, now, grid):
+        """Back out of one grid rounding band, only along the measured outward normal."""
+        if not (self.cone_mission and self.p('online_mapping')) or self.path_recovery.active:
+            return False
+        if getattr(self, 'pivot_active', False) or now - self.started > 4. or now - self.started < .25:
+            return False
+        body = self.p('robot_radius_m')
+        step = self.geom.resolution
+        if not 0 < step <= .101 or not np.isfinite(pose).all():
+            return False
+        from haic_navigation.public_map import REGION_BOUNDS, Region
+        x0, x1, y0, y1 = REGION_BOUNDS[Region.CLIFF_COURSE]
+        reach = body + self.p('safety_margin_m') + .25
+        if x0-reach <= pose[0] <= x1+reach and y0-reach <= pose[1] <= y1+reach:
+            return False
+        x, y = self.geom.cell(pose[:2])
+        n = math.ceil(reach / step) + 1
+        if min(x,y,grid.shape[1]-x-1, grid.shape[0]-y-1) < n:
+            return False
+        window = grid[y-n:y+n+1, x-n:x+n+1]
+        ii,jj = np.nonzero((window < 0) | (window > 35))
+        if not len(ii) or np.any(window[ii,jj] < 65):
+            return False
+        # Keep the full body disk. Refine only a square rounding off the wall.
+        delta = (np.column_stack((jj-n+x,ii-n+y)) + .5 - self.geom.grid_xy(pose[:2])) * step
+        gaps = np.linalg.norm(np.maximum(np.abs(delta) - .5*step,0.),axis=1)
+        gap = float(np.min(gaps))
+        # A raster face can be slightly closer than the measured wall.
+        # Refine up to a tenth of a cell, only with both raw checks below.
+        if gap < body - min(.01,step*.10) or gap > body + .10:
+            return False
+        a = self.geom.origin_yaw
+        rot = np.array([[math.cos(a), -math.sin(a)],[math.sin(a),math.cos(a)]])
+        direction = -(rot @ delta[np.argmin(gaps)])
+        direction /= np.linalg.norm(direction)
+        close = gaps < body + .18
+        if np.any((delta[close] @ rot.T) @ direction >= -body*.75):
+            return False
+        # The full normal footprint must fit at the end of this short translation.
+        end = delta - .22 * (direction @ rot)
+        if np.min(np.linalg.norm(np.maximum(np.abs(end)-step*.5,0.),axis=1)) <= body + self.p('safety_margin_m'):
+            return False
+        dt = max(0.,min(.2,now-self.last_tick))
+        prev = math.hypot(self.last_command[0],self.last_vy)
+        # The gait phase signal is disabled below 0.10 m/s.
+        speed = min(.12, self.p('max_vx'), prev + self.p('max_accel') * dt)
+        if speed <= 0 or speed+speed**2/(2*self.p('max_accel')) > .20:
+            return False
+        angle = math.atan2(direction[1],direction[0])
+        for key in ('cloud','scan'):
+            obs = self.observations.get(key,())
+            if len(obs) < 5 or obs[3] or not 0 <= now - obs[1] <= .35:
+                return False
+            points = obs[4]
+            if len(points) < 2 or not np.isfinite(points).all():
+                return False
+            near = points - pose[:2]
+            near = near[np.einsum('ij,ij->i',near,near) <= (body+.14)**2]
+            if len(near)<2 or np.any(near @ direction >= -body*.75) or np.min(np.linalg.norm(near,axis=1))>gap+step:
+                return False
+            if swept_collision(points, (pose[0],pose[1],angle), speed, 0.,
+                               body+.005, deceleration=self.p('max_accel')):
+                return False
+        self.path, self.free, self.map_dirty = [], None, True
+        self.next_plan_at = self.last_tick = now
+        self.command(speed*math.cos(angle-pose[2]),0.,speed*math.sin(angle-pose[2]))
+        self.reason = 'CLEARING_START'
+        return True
+
     def _refresh_path(self, pose, now):
         recovery = self.path_recovery
         failure = recovery.update(pose[:2], now)
@@ -901,6 +970,8 @@ class Navigator(Node):
             normal_path, free = planner(grid, self.geom, pose[:2], route_goal, radius)
         except ValueError as exc:
             error = str(exc)
+            if error == "WAIT_OBSERVED_START_FOOTPRINT" and self._clear_start(pose, now, grid):
+                return False
 
         # A complete safe route can resume even while stationary. A partial
         # exploration path must not interrupt an established wall-following step.
