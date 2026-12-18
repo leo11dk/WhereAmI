@@ -179,3 +179,40 @@ class TransitionTests(unittest.TestCase):
         n._cross_tight(n.pose(),.5,1.1)
         self.assertEqual(self.events[-1][0],'replan')
         self.assertEqual(self.events[-1][1][0],'PATH_SEGMENT_BLOCKED')
+
+    def test_shifted_pivot_brakes_and_rechecks_before_resuming(self):
+        self.accept()
+        n=self.node
+        n.last_pose=np.array([15.5,22.2,1.1])
+        n._settle_at_goal(.0,0.)
+        self.assertTrue(n.pivot_active)
+        n.last_pose=np.array([15.9,22.2,1.3])
+        n.inputs['odom'][0].twist.twist.linear.x=.12
+        self.assertTrue(n._settle_at_goal(.4,1.))
+        self.assertEqual(n.reason,'BRAKING_AT_PIVOT')
+        np.testing.assert_allclose(n.pivot_anchor,[15.5,22.2])
+        n.inputs['odom'][0].twist.twist.linear.x=0.
+        n._settle_at_goal(.4,1.1)
+        n._stop_for_wait('WAIT_FRESH_POSE_TF')
+        n._settle_at_goal(.4,1.5)
+        self.assertTrue(n.pivot_braking)
+        n._settle_at_goal(.4,1.85)
+        self.assertFalse(n.pivot_braking)
+        np.testing.assert_allclose(n.pivot_anchor,n.last_pose[:2])
+        self.assertEqual(self.events[-1][0],'turn')
+        self.assertNotIn('done',[k for k,v in self.events])
+        n.last_pose=np.array([16.02,22.2,1.57])
+        n._settle_at_goal(.52,2.0)
+        self.assertEqual(self.events[-1],('done',('FAILED','PIVOT_OUTSIDE_OBSERVATION_AREA')))
+
+    def test_only_in_place_views_may_change_rotation_center(self):
+        for cone,delta in [(True,.45),(False,.0)]:
+            self.node.goal_id=None
+            self.node.state='IDLE'
+            self.accept(cone=cone,dx=delta)
+            n=self.node
+            n.last_pose=n.pose()
+            n.last_pose[2]=.1
+            n._settle_at_goal(.12,1.)
+            self.assertFalse(n.pivot_active)
+            self.assertFalse(n._settle_at_goal(.4,1.3))

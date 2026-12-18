@@ -635,6 +635,10 @@ class Navigator(Node):
         self.waypoint_best = None
         # Repeated yaw acquisition needs a short braking interval.
         # The success gate still requires continuous in-tolerance samples.
+        self.pivot_active = False
+        self.pivot_braking = False
+        self.pivot_stable_since = None
+        self.pivot_anchor = None
         self.heading_restarts = 0
         self.turn_brake_until = -math.inf
         self.arrival_radius = self.p('goal_tolerance_m')
@@ -646,6 +650,7 @@ class Navigator(Node):
             x, y = target
             if min(x - x0, x1 - x, y - y0, y1 - y) > 0.85:
                 self.arrival_radius = 0.32
+                self.pivot_anchor = target.copy()
         self.arrival = ArrivalGate(self.arrival_radius, self.p('settle_sec'))
         self.publish_path()
         self.publish_status()
@@ -695,6 +700,8 @@ class Navigator(Node):
     def _stop_for_wait(self, reason):
         self.command(0.0, 0.0)
         self.heading_ok_at = -math.inf
+        self.pivot_stable_since = None
+        self.turn_brake_until = -math.inf
         self.reason = 'HOLD: ' + reason
         if self.arrival is not None:
             self.arrival.update(self.now(), math.inf, 0.0, 0.0)
@@ -909,10 +916,38 @@ class Navigator(Node):
         self.publish_path()
         return True
 
+    def _pivot_distance(self, now, speed, spin):
+        """Brake before moving an in-place camera pivot. Never shift a travel goal."""
+        xy = self.last_pose[:2]
+        if np.linalg.norm(xy - self.goal) > 0.50:
+            self.finish('FAILED', 'PIVOT_OUTSIDE_OBSERVATION_AREA')
+            return None
+        distance = float(np.linalg.norm(xy - self.pivot_anchor))
+        if not self.pivot_braking and distance <= self.arrival_radius:
+            return distance
+        self.pivot_braking = True
+        if speed > 0.03 or abs(spin) > 0.05:
+            self.pivot_stable_since = None
+        elif self.pivot_stable_since is None:
+            self.pivot_stable_since = now
+        if self.pivot_stable_since is None or now - self.pivot_stable_since < 0.30:
+            self.command(0., 0.)
+            self.reason = 'BRAKING_AT_PIVOT'
+            self.arrival.update(now, math.inf, speed, spin)
+            return None
+        self.pivot_anchor = xy.copy()
+        self.pivot_stable_since = None
+        self.pivot_braking = False
+        return 0.0
+
     def _settle_at_goal(self, distance, now):
         odom = self.inputs['odom'][0]
         v = odom.twist.twist.linear
         w = odom.twist.twist.angular
+        if self.cone_mission and getattr(self, 'pivot_active', False):
+            distance = self._pivot_distance(now, math.hypot(v.x, v.y), w.z)
+            if distance is None:
+                return True
         if distance <= getattr(self, 'arrival_radius', self.p('goal_tolerance_m')):
             if self.goal_yaw is not None:
                 error = wrap_angle(self.goal_yaw - self.last_pose[2])
@@ -937,6 +972,8 @@ class Navigator(Node):
                         self.heading_ok_at = -math.inf
                 if abs(error) > tolerance:
                     self.arrival.update(now, math.inf, math.hypot(v.x, v.y), w.z)
+                    if self.cone_mission and getattr(self, 'pivot_anchor', None) is not None:
+                        self.pivot_active = True
                     self.reason = 'ALIGNING_AT_GOAL'
                     desired = (
                         0.0,
@@ -1044,7 +1081,14 @@ class Navigator(Node):
         if not segment_free(self.free, self.geom, pose[:2], aim):
             self._request_replan('PATH_SEGMENT_BLOCKED', now)
             return
-        self._checked_motion((speed, 0.), (pose[0], pose[1], angle), now,
+        # Once the first step has landed, avoid walking broadside if
+        # heading drift would turn the centerward command into a pure slide.
+        limit = self.p('max_angular_accel') * dt
+        turn = 0.
+        if speed >= 0.08 and abs(error) > math.pi / 4:
+            turn = math.copysign(min(0.18, self.p('max_wz')), error)
+        wz = float(np.clip(turn, self.last_command[1] - limit, self.last_command[1] + limit))
+        self._checked_motion((speed, wz), (pose[0], pose[1], angle), now,
                              vector=command)
 
     def _send_motion(self, desired, pose, now):

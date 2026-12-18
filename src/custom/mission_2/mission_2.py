@@ -370,8 +370,11 @@ class Mission2(Mission):
             # Within one body radius of the sill do not request a U-turn
             # when a forward crossing still fits the swept footprint.
             in_opening = d <= 0.35 and width / 2 - offset >= 0.35 + 0.03 + 0.075
-            near_entry = (0 <= d < 0.85 and (offset <= 0.15 or in_opening)
-                          and abs(remainder(pose.yaw - pi / 2, 2 * pi)) <= 0.35)
+            heading_error = abs(remainder(pose.yaw - pi / 2, 2 * pi))
+            near_entry = (0 <= d < 0.85 and (
+                (offset <= 0.15 and heading_error <= 0.35)
+                or (in_opening and heading_error <= 0.60)
+            ))
             if target is None and not near_entry:
                 stage = (door.x, door.y - 1.90)
                 if d > 3.5 and cos(pose.yaw - SEARCH_HEADINGS[0]) < -0.5:
