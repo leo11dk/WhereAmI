@@ -88,7 +88,7 @@ def leg(history,xy,target,baseline):
     nav.p=params.get
     nav.geom,nav.occupancy=G,GRIDS[history]
     near=WALLS[np.max(abs(WALLS-xy),axis=1)<.85]
-    nav.observations={'scan':(near,), 'cloud':(near,)}
+    nav.observations={key:(near,0.,0.,None,near) for key in ('scan','cloud')}
     disk=params['robot_radius_m']+params['safety_margin_m']
     if not baseline:
         disk=nav._clearance(np.array(xy),True)
@@ -101,7 +101,8 @@ def leg(history,xy,target,baseline):
         if nav.occupancy[j,i]<0: return 'floor_unobserved'
         if not graph(history,params['robot_radius_m'])[j,i]: return 'body_or_unknown'
         return 'start_margin'
-    if planning.swept_collision(near,(*xy,0.),0.,0.,disk+.075):
+    points,padding=nav._collision_sample('scan',disk < params['robot_radius_m']+params['safety_margin_m'])
+    if planning.swept_collision(points,(*xy,0.),0.,0.,disk+padding):
         return 'live_start'
     if not components[v,u]: return 'goal_unavailable'
     if components[j,i]!=components[v,u]:return 'disconnected'

@@ -318,8 +318,9 @@ class Navigator(Node):
                     )
                     points = points[keep]
                 points = (points @ rotation.T + translation)[:, :2]
-                # Retain one actual point in each occupied 5cm XY cell. Collision
-                # envelope below includes the cell diagonal as extra clearance.
+                # Keep the unthinned obstacle returns for close-range checks.
+                # Navigation and door fitting still see the 5 cm grid.
+                dense = points
                 if len(points):
                     _, ix = np.unique(
                         np.floor(points / 0.05).astype(np.int64),
@@ -327,7 +328,7 @@ class Navigator(Node):
                         return_index=True,
                     )
                     points = points[ix]
-                self.observations[key] = (points, stamp, wall, None)
+                self.observations[key] = (points, stamp, wall, None, dense)
                 self.processed[key] = stamp
             except TransformException:
                 # Same input can be retried once timestamped TF arrives.
@@ -514,6 +515,17 @@ class Navigator(Node):
             )
         )
 
+    _TIGHT_PAD = 0.03
+    _LIVE_PAD = 0.075
+
+    def _collision_sample(self, key, narrow):
+        # A 5 cm cell may hide a closer hit by up to 7.07 cm. Only drop
+        # that allowance when testing every original return from this frame.
+        obs = self.observations[key]
+        if narrow and len(obs) > 4 and len(obs[4]):
+            return obs[4], 0.005
+        return obs[0], self._LIVE_PAD
+
     def _clearance(self, pose, cone_mission):
         """Use the tight footprint only where the normal start disk won't fit.
 
@@ -522,7 +534,7 @@ class Navigator(Node):
         """
         body, extra = self.p('robot_radius_m'), self.p('safety_margin_m')
         normal = body + extra
-        if not (cone_mission and self.p('online_mapping') and extra > 0.03):
+        if not (cone_mission and self.p('online_mapping') and extra > self._TIGHT_PAD):
             return normal
         from haic_navigation.public_map import REGION_BOUNDS, Region
         x0, x1, y0, y1 = REGION_BOUNDS[Region.CLIFF_COURSE]
@@ -537,7 +549,7 @@ class Navigator(Node):
             return normal
         window = grid[y-cells:y+cells+1, x-cells:x+cells+1]
         rows, cols = np.nonzero((window < 0) | (window > 35))
-        tight = body + 0.03
+        tight = body + self._TIGHT_PAD
         constrained = observed = False
         if rows.size:
             distances = np.hypot(rows - cells, cols - cells) * step - step * math.sqrt(0.5)
@@ -547,15 +559,15 @@ class Navigator(Node):
                 return normal
             constrained = bool(near.any())
         for key in ('scan', 'cloud'):
-            points = self.observations[key][0]
+            points, pad = self._collision_sample(key, True)
             if not len(points):
                 continue
             observed = True
             delta = points - pose[:2]
             nearest = float(np.min(np.einsum('ij,ij->i', delta, delta)))
-            if not math.isfinite(nearest) or nearest <= (tight + 0.075) ** 2:
+            if not math.isfinite(nearest) or nearest <= (tight + pad) ** 2:
                 return normal
-            constrained |= nearest <= (normal + 0.075) ** 2
+            constrained |= nearest <= (normal + self._LIVE_PAD) ** 2
         return tight if constrained and observed else normal
 
     def accept_goal(self, goal):
@@ -1113,17 +1125,16 @@ class Navigator(Node):
         self._checked_motion(command, pose, now)
 
     def _checked_motion(self, command, pose, now, vector=None):
-        radius = self._clearance(pose, self.cone_mission) + 0.075
-        collision = any(
-            swept_collision(
-                self.observations[key][0],
-                pose,
-                *command,
-                radius,
-                deceleration=self.p('max_accel'),
-            )
-            for key in ('scan', 'cloud')
-        )
+        base = self._clearance(pose, self.cone_mission)
+        normal = self.p('robot_radius_m') + self.p('safety_margin_m')
+        narrow = self.cone_mission and base < normal
+        collision = False
+        for key in ('scan', 'cloud'):
+            points, pad = self._collision_sample(key, narrow)
+            if swept_collision(points, pose, *command, base + pad,
+                               deceleration=self.p('max_accel')):
+                collision = True
+                break
         if collision:
             self.command(0.0, 0.0)
             self.reason = 'LIVE_OBSTACLE_STOP'

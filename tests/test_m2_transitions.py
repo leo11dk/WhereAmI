@@ -41,6 +41,60 @@ class TransitionTests(unittest.TestCase):
         n.observations['cloud']=(np.array([[15.9,22.2]]),)
         self.assertAlmostEqual(n._clearance(n.pose(),True), .5)
 
+    def test_close_wall_needs_both_live_and_grid_clearance(self):
+        n = self.node
+        p = n.pose()
+        for gap, radius in ((.38, .50), (.3849, .50), (.3851, .38), (.440, .38),
+                            (.455, .38), (.571, .38), (.58, .50)):
+            with self.subTest(gap=gap):
+                rays = np.array([[p[0]+gap, p[1]]])
+                n.observations = {k: (rays, 1., 1., None, rays) for k in ('scan', 'cloud')}
+                self.assertAlmostEqual(n._clearance(p, True), radius)
+                self.assertAlmostEqual(n._clearance(p, False), .50)
+        n.observations['scan'] = (np.array([[p[0]+.42, p[1]]]),)
+        for value in (100, 36, -1):
+            n.occupancy[32, 29] = value
+            self.assertAlmostEqual(n._clearance(p, True), .50)
+
+    def test_close_live_point_blocks_motion_toward_wall_only(self):
+        n = self.node
+        n.reason = ''
+        n.blocked_since = None
+        n.cone_mission = True
+        p = n.pose()
+        rays = np.array([[p[0]+.43, p[1]]])
+        n.observations = {k: (rays, 1., 1., None, rays) for k in ('cloud','scan')}
+        n._checked_motion((.1, 0.), (*p[:2], 0.), 1.)
+        self.assertEqual(self.events[-1], ('command', (0.,0.)))
+        self.assertEqual(n.reason, 'LIVE_OBSTACLE_STOP')
+        n._checked_motion((.1, 0.), (*p[:2], math.pi), 1.1)
+        self.assertEqual(self.events[-1], ('command', (.1,0.)))
+        n.cone_mission = False
+        n._checked_motion((.1, 0.), (*p[:2], math.pi), 1.2)
+        self.assertEqual(self.events[-1], ('command', (0.,0.)))
+
+    def test_second_live_source_can_veto_narrow_departure(self):
+        n = self.node
+        p = n.pose()
+        for gap in (.399, .35, .2, math.nan):
+            n.observations['cloud'] = (np.array([[p[0]+gap, p[1]]]),)
+            self.assertAlmostEqual(n._clearance(p, True), .50)
+
+    def test_point_removed_by_thinning_can_block_departure(self):
+        n = self.node
+        p = n.pose()
+        sparse = np.array([[p[0]+.395, p[1]]])
+        dense = np.vstack([sparse, [p[0]+.36, p[1]]])
+        n.observations['scan'] = (sparse, 1., 1., None, dense)
+        self.assertAlmostEqual(n._clearance(p, True), .5)
+        self.assertIs(n._collision_sample('scan', False)[0], sparse)
+        self.assertIs(n._collision_sample('scan', True)[0], dense)
+        n.observations['scan'] = (sparse, 2., 2., None, sparse)
+        self.assertAlmostEqual(n._clearance(p, True), .38)
+        n.observations['scan'] = (sparse, 3., 3., None)
+        self.assertAlmostEqual(n._clearance(p, True), .50)
+        self.assertAlmostEqual(n._collision_sample('scan', True)[1], .075)
+
     def test_missing_rays_do_not_relax_margin(self):
         n=self.node
         n.occupancy[32,30]=100
