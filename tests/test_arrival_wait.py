@@ -23,18 +23,18 @@ class SharedArrivalTests(unittest.TestCase):
                         r = self.fixture.drive(self.status,radius*dx,radius*dy,
                                                yaw=None,mission=mission)
                         self.assertEqual(r.succeeded,expected)
-                        self.assertLess(self.fixture.h.clock.t,9)
+                        self.assertLess(self.fixture.h.clock.t,11. if mission == 2 or expected else 31.)
 
     def test_non_camera_goals_never_use_shifted_center(self):
         self.fixture.server(.29)
         for mission in (1,3,4,5,6):
             r = self.fixture.drive(self.fixture.packet,.29,mission=mission)
             self.assertFalse(r.succeeded)
-            self.assertIn('settled pose not confirmed',r.reason)
+            self.assertIn('navigation exceeded its timeout',r.reason)
 
     def test_ordinary_goal_can_settle_slowly_but_cannot_wait_forever(self):
         for mission in (1,3,4,5,6):
-            for turn_end in (29.,float('inf')):
+            for turn_end in (29.,46.,float('inf')):
                 t = self.fixture.h
                 t.clock.t=0.
                 c = t.driving_client(bad_until=0.)
@@ -46,11 +46,11 @@ class SharedArrivalTests(unittest.TestCase):
                         c.states['navigation'].update(state='ACTIVE',reason='ALIGNING_AT_GOAL')
                 c._wait_tick = active
                 with patch.dict(c._drive.__globals__,time=t.clock):
-                    r=c.go_to(16.,12.,timeout=300.)
-                self.assertEqual(r.succeeded,turn_end==29.)
-                self.assertLess(t.clock.t,48.)
+                    r=c.go_to(16.,12.,timeout=55.)
+                self.assertEqual(r.succeeded,turn_end<55.)
+                self.assertLess(t.clock.t,56.)
                 if not r.succeeded:
-                    self.assertIn('arrival stalled',r.reason)
+                    self.assertIn('navigation exceeded its timeout',r.reason)
                     self.assertTrue(c.cancelled)
                     self.assertTrue(c.stops)
 

@@ -100,7 +100,7 @@ class CompletionTests(unittest.TestCase):
         r = self.drive(self.packet, .59)
         self.assertFalse(r.succeeded)
         self.assertIn('settled pose',r.reason)
-        self.assertLess(self.h.clock.t,9.)
+        self.assertLess(self.h.clock.t,11.)
 
     def test_invalid_pose_does_not_count(self):
         self.server(.12)

@@ -25,10 +25,12 @@ class CameraPivotTests(TestCase):
 
     def measured_turns(self, starts):
         # Each turn now reads TF again before returning to the camera.
-        # Use the next measured start for that sample and hold the last one.
+        # Preserve the last measured position and report the final leftward turn.
         samples = []
         for i, start in enumerate(starts):
-            samples.extend([start, starts[min(i + 1, len(starts) - 1)]])
+            end = (starts[i+1] if i+1 < len(starts)
+                   else NS(x=start.x, y=start.y, yaw=self.m.SEARCH_HEADINGS[-1]))
+            samples.extend([start, end])
         self.task._entry_pose = Mock(side_effect=samples)
 
     def test_each_turn_uses_measured_pivot(self):

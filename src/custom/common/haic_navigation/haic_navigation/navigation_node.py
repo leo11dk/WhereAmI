@@ -464,6 +464,9 @@ class Navigator(Node):
             payload['goal_xy'] = self.goal.tolist()
         if self.last_pose is not None:
             payload['pose_xy'] = self.last_pose[:2].tolist()
+            if (override is None and self.state == 'ACTIVE'
+                    and getattr(self, 'goal_yaw', None) is not None):
+                payload['yaw_error_rad'] = float(wrap_angle(self.goal_yaw - self.last_pose[2]))
             if self.goal is not None:
                 payload['distance_m'] = float(
                     np.linalg.norm(self.goal - self.last_pose[:2])

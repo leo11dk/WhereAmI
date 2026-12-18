@@ -311,7 +311,11 @@ class Mission2(Mission):
                     or dist(current, xy) > 0.50 + 1e-9):
                 raise RuntimeError("turn left the alignment area")
             if result.succeeded:
-                return end
+                if abs(remainder(direction - end.yaw, 2 * pi)) <= 0.12 + 1e-9:
+                    return end
+                if attempt:
+                    raise RuntimeError("turn heading unconfirmed")
+                self.log("[mission 2] recheck turn heading after stop")
             xy = current
 
     def _enter_room(self, door):
