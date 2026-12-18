@@ -199,6 +199,9 @@ class Mission4(Mission):
                                       waypoint.xy[1] - current.y))
             # Long corridor legs need time for the robot's slow, stop-confirmed gait.
             goal_timeout = min(180.0, max(100.0, 45.0 + distance / 0.11))
+            # Only the final camera stop has to settle both heading and position.
+            if not inside and index == len(route) - 1:
+                goal_timeout = 400.0
             result = self.navigation.go_to(
                 *waypoint.xy,
                 yaw=0.0 if index == len(route) - 1 else None,
