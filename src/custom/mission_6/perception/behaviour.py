@@ -422,11 +422,11 @@ class VisualBehaviour:
    self.emit('retry_initial_pose_observation')
    return self.wait_root(timeout=35)
 
- def execute(self,max_touches=90,enter_field=True):
+ def execute(self,max_touches=90,enter_field=True,*,entry_distance=1.4):
   self.wait_initial_pose()
   if enter_field:
    try:
-    self.entry()
+    self.entry(distance=entry_distance)
    except ObservationTimeout:
     if not self.node.params.get('stage_recovery'):
      raise

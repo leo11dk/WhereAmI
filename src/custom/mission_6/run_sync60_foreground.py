@@ -154,6 +154,7 @@ def run(out):
                 mission.params.update(
                     balance_recovery=True,
                     tap_stance_bounds=(0.18, 0.245),
+                    practice_start_at_field_entrance=True,
                     perception_output=str(out / "mission"),
                 )
                 mission.randomize()

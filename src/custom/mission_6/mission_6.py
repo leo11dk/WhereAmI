@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import sys
 import threading
-from math import dist
+from math import dist, pi
 from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parents[2]
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from mission_api import Mission, MissionResult, run_standalone  # noqa: E402
+from mission_api import FAIL, Mission, MissionResult, run_standalone  # noqa: E402
 
 
 class Mission6(Mission):
@@ -456,6 +456,8 @@ class Mission6(Mission):
         return dict(succeeded=kick.succeeded,stages=stages)
 
     def run(self) -> MissionResult:
+        from dataclasses import asdict
+
         sync60 = Path(__file__).resolve().parent / 'models' / 'sync60'
         tap = self.policies.setdefault('tap', sync60)
         self.params.setdefault('calibrated_keeper_timing', True)
@@ -491,13 +493,46 @@ class Mission6(Mission):
             def progress(row):
                 sensors.record(row)
                 self.log(json.dumps(row))
+            entry_distance = 1.4
+            navigation = None
+            if not self.params.get('practice_start_at_field_entrance'):
+                from custom.common.landmarks import LandmarkId
+                from custom.common.navigation_client import NavigationClient
+
+                landmark = LandmarkId.SOCCER_FIELD_ENTRANCE
+                progress(dict(stage='navigate_to_field_entrance', landmark=landmark.value))
+                navigator = NavigationClient(self)
+                try:
+                    arrival = navigator.go_to_landmark(landmark, yaw=pi)
+                    # A changed localization session invalidates the previous
+                    # route. Replan once from a fresh pose before entering.
+                    if arrival.reason == 'LANDMARK_ROUTE_LOCALIZATION_CHANGED':
+                        progress(dict(stage='replan_field_route', reason=arrival.reason))
+                        arrival = navigator.go_to_landmark(landmark, yaw=pi)
+                finally:
+                    self.stop()
+                navigation = asdict(arrival)
+                progress(dict(stage='field_entrance_navigation_result', **navigation))
+                if not arrival.succeeded:
+                    return MissionResult(self.MISSION, FAIL, arrival.reason, data=dict(
+                        action_chain=dict(succeeded=False, reason='field_entrance_navigation_failed'),
+                        navigation=navigation, sensor_log=str(sensors.output),
+                    ))
+                # The landmark is at the doorway threshold. From there, stop
+                # 0.65 m inside, as in the entrance benchmark.
+                entry_distance = .65
+
             recoveries=[]
             for attempt in range(9):
                 behaviour = VisualBehaviour(self, progress=progress)
                 try:
                     behaviour.wait_initial_pose()
                     sensors.audit()
-                    outcome = behaviour.execute(max_touches=int(self.params.get('max_touches', 90)),enter_field=attempt==0)
+                    outcome = behaviour.execute(
+                        max_touches=int(self.params.get('max_touches', 90)),
+                        enter_field=attempt == 0,
+                        entry_distance=entry_distance,
+                    )
                     break
                 except LocalizationEpochChanged as error:
                     if error.respawn:raise RuntimeError('robot_respawned: trial cannot qualify without falls') from error
@@ -508,7 +543,7 @@ class Mission6(Mission):
                     self.stop();self._sensor_behaviour=None;behaviour.close()
             outcome['localization_recoveries']=recoveries
             sensors.record(dict(stage='action_chain_finished', outcome=outcome))
-            return self.result(action_chain=outcome, sensor_log=str(sensors.output))
+            return self.result(action_chain=outcome, navigation=navigation, sensor_log=str(sensors.output))
 
 
 
