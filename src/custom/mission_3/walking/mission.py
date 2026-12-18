@@ -8,7 +8,8 @@ import time
 
 import numpy as np
 
-from custom.common.landmarks import LandmarkId, get_landmark
+from custom.common.landmarks import REGION_BOUNDS, ROOM_SLOTS, LandmarkId, Region, get_landmark
+from custom.common.regions import region_at
 from custom.common.navigation_client import NavigationClient
 from haic_navigation.geometry import matrix_pose, se2_matrix
 from haic_sensors.core import read_xyz
@@ -371,6 +372,41 @@ class LidarCourse:
         self.walk((exit_door.x + .58, exit_door.y), 0., .22, lane_error=.22)
 
 
+def approach_entrance(navigation, entrance, context):
+    """Allow a side-on approach to settle away from the outer wall."""
+    deadline = time.monotonic() + 120.
+    ready_by = time.monotonic() + 45.
+    pose = navigation.get_position()
+    while not pose.valid:
+        if not context.ok() or time.monotonic() >= ready_by:
+            raise RuntimeError("course_approach_pose_unavailable")
+        time.sleep(CONTROL_INTERVAL)
+        pose = navigation.get_position()
+
+    target = (entrance.x + .85, entrance.y)
+    # Preserve direct approaches from the corridor, cone room and nearby rooms.
+    # A long approach along the corridor ends almost perpendicular to the door.
+    if (region_at(pose.x, pose.y) not in ROOM_SLOTS
+            or abs(pose.y - entrance.y) <= abs(pose.x - target[0])):
+        return navigation.go_to(*target, yaw=math.pi, timeout=deadline - time.monotonic())
+
+    x0, x1, _, _ = REGION_BOUNDS[Region.CORRIDOR]
+    session = (pose.epoch, pose.map_id)
+    stage = navigation.go_to((x0 + x1) / 2, entrance.y,
+                             timeout=deadline - time.monotonic(), observation_session=session)
+    if not stage.succeeded:
+        return stage
+    reached = navigation.get_position()
+    if (not reached.valid or (reached.epoch, reached.map_id) != session
+            or region_at(reached.x, reached.y) != Region.CORRIDOR.value
+            or abs(reached.y - entrance.y) > .24):
+        raise RuntimeError("course_staging_pose_not_confirmed")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("course_approach_timeout")
+    return navigation.go_to(*target, yaw=math.pi, timeout=remaining, observation_session=session)
+
+
 class Mission3(Mission):
     MISSION = 3
 
@@ -382,7 +418,7 @@ class Mission3(Mission):
         navigation = NavigationClient(self)
         course = LidarCourse(self, navigation)
         try:
-            result = navigation.go_to(entrance.x + .85, entrance.y, yaw=math.pi, timeout=120.)
+            result = approach_entrance(navigation, entrance, self.context)
             if not result.succeeded:
                 return MissionResult(3, FAIL, result.reason)
             position = navigation.get_position()
