@@ -1,27 +1,15 @@
 #!/usr/bin/env python3
+"""Run the walking route for Mission 3."""
 
-from __future__ import annotations
-
-import sys
 from pathlib import Path
+import sys
 
 SRC_ROOT = Path(__file__).resolve().parents[2]
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from mission_api import Mission, MissionResult, run_standalone  # noqa: E402
-
-
-class Mission3(Mission):
-    MISSION = 3
-
-    def __init__(self) -> None:
-        super().__init__()
-
-    def run(self) -> MissionResult:
-        self.begin_mission(3)
-        # TODO: Cross the cliff course (a fall respawns G1 at the start: /g1/respawned).
-        return self.result()
+from custom.mission_3.walking.mission import Mission3
+from mission_api import run_standalone
 
 
 if __name__ == "__main__":
