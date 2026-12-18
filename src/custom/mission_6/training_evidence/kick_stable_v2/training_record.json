@@ -1,0 +1,44 @@
+{
+  "run": "20261206T051711_148112Z_kick_stable_v2",
+  "task": "HAIC-G1-Kick-Stable-v2",
+  "num_envs": 128,
+  "iterations": 60000,
+  "fresh_training": true,
+  "project_commit": "53886e3256132b07da759d9f8d34c53f3b80d041",
+  "lab_commit": "b43b2889e5c94214f9ed42c8195c4b14c60f8ab0",
+  "original_motion_url": "https://raw.githubusercontent.com/OpenDriveLab/RoboNaldo/9377c4f2bd55f11728e0c06df679796ee7bf4a4c/motions/right_kick.npz",
+  "original_motion_sha256": "7bddff4e9339349b1fb7522a293dd89b457a8a55409871e94b01910cbcdfaba2",
+  "training_sequence_sha256": "3ed7f7183ec9e4fc3c12df6424dc3101b0b13f118e20d2949e552f3cd89f6a0e",
+  "source_snapshot_sha256": {
+    "prepare_stable_kick.py": "881d13c01a5cf419d8fac3490aee10b63999e0f9fbe804646656a45e823350b2",
+    "stable_task.py": "e80847aa57fdd5cbc818c36bf40a05a8d0c60c6e99676ec3cba58b61bcc38803",
+    "stable_train_entry.py": "88cefc63fbd597465c27aa8c9ead28964ad5789ceef579de32a5d7601ebbc965",
+    "train_stable.py": "076ff9e7b41e83a6c441693de970f2d106ca9c35903afff3021d08707f518b1e"
+  },
+  "checkpoint": "model_59999.pt",
+  "checkpoint_sha256": "1ffdeb41a3e0bcbe7d907b8779a7db0222468aae0969a8852dd977f8c91e9a75",
+  "deployment_policy_sha256": "a055944446cafc1d3b33f5c724490d72c1e1bbf20d5cbd56b89458c86f28be34",
+  "deployment_reference_sha256": "0a72d88747838e36bbae42b589250e3d4c3a47d0e6ffee678b385c9ae9206aff",
+  "motion_preparation": {
+    "single_frames": 874,
+    "hold_frames": 250,
+    "cycle_frames": 1124,
+    "cycles": 3,
+    "single_seconds": 17.48,
+    "training_seconds": 67.44,
+    "speed_factor": 0.8,
+    "transition_seconds": 0.8,
+    "initial_stand_seconds": 0.6,
+    "cycle_start_frames": [
+      0,
+      1124,
+      2248
+    ],
+    "max_abs_root_z_correction_m": 0.05449477166248569,
+    "correction_method": "smooth minimum foot sole Z; one support foot, no jumping",
+    "robot_xml_sha256": "83fcfbf957517223423f740b9d559368d923d1e836f58858977cecded5fce086",
+    "mass_kg": 33.74682,
+    "body_count": 31,
+    "source_sha256": "22563e840b8e88eb7bcc68f51db4a87f93e039f2a81502d41977c9ddcad449ea"
+  }
+}
