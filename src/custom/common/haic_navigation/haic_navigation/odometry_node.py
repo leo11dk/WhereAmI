@@ -135,7 +135,10 @@ class LidarOdometry(Node):
                 Time.from_msg(msg.header.stamp),
             )
         except TransformException:
-            self.ready, self.state = False, 'WAIT_SCAN_TIME_EXTRINSIC_TF'
+            # A scan can arrive before its exact TF on another subscription.
+            # Retain the last accepted pose and let its normal freshness limit
+            # gate readiness while this scan stays queued for another attempt.
+            self.state = 'WAIT_SCAN_TIME_EXTRINSIC_TF'
             return
         self.pending.popleft()
         try:
