@@ -28,4 +28,13 @@ class SharedStructureTests(unittest.TestCase):
             path = CUSTOM / f'mission_{number}/mission_{number}.py'
             tree = ast.parse(path.read_text())
             classes = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+            # The Mission 3 entry point re-exports its LiDAR implementation.
+            if number == 3:
+                for node in tree.body:
+                    if (isinstance(node, ast.ImportFrom)
+                            and node.module == 'custom.mission_3.walking.mission'
+                            and any(a.name == 'Mission3' and a.asname is None for a in node.names)):
+                        implementation = path.parent / 'walking' / 'mission.py'
+                        body = ast.parse(implementation.read_text()).body
+                        classes.update(n.name for n in body if isinstance(n, ast.ClassDef))
             self.assertIn(f'Mission{number}', classes)

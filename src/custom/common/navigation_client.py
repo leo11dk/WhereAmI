@@ -547,6 +547,20 @@ class NavigationClient:
                     yaw if index == len(waypoints) - 1 else None, deadline,
                     allow_respawn_retry=False)
                 observed = self.get_position()
+                until = min(deadline, time.monotonic() + 2.0)
+                if result.succeeded and not observed.valid:
+                    self.node.log(f'[landmark] {waypoint.stage} waiting for pose: {observed.reason}')
+                while result.succeeded and not observed.valid and time.monotonic() < until:
+                    self._check_running()
+                    if self._respawn_count() != respawns:
+                        raise RuntimeError('LANDMARK_ROUTE_INTERRUPTED_BY_RESPAWN')
+                    if (observed.epoch not in (None, initial_epoch)
+                            or observed.map_id not in (None, initial_map)):
+                        raise RuntimeError('LANDMARK_ROUTE_LOCALIZATION_CHANGED')
+                    self._wait_tick()
+                    observed = self.get_position()
+                if result.succeeded and self._respawn_count() != respawns:
+                    raise RuntimeError('LANDMARK_ROUTE_INTERRUPTED_BY_RESPAWN')
                 region = 'unknown'
                 if observed.valid:
                     try:
