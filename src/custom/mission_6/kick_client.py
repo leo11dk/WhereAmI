@@ -384,6 +384,19 @@ class KickController:
                 self._cv.wait(.02)
         return dict(succeeded=False,reason='post_release_not_stationary',start_sim_sec=start,end_sim_sec=self._clock)
 
+    def planted_shot_joints(self):
+        """Read the current leg and waist positions with a fresh upright IMU sample."""
+        with self._cv:
+            tilt, spin = self._tilt_and_spin()
+            if tilt is None or tilt > 15. or spin > .30:
+                return None
+            support = ['hip' in name or 'knee' in name or 'ankle' in name or 'waist' in name
+                       for name in self.policy.names]
+            positions, speeds = self._joints[1][support], self._joints[2][support]
+            if len(positions) < 12 or np.linalg.norm(speeds) > 1.5:
+                return None
+            return dict(t=self._clock, joints_rad=positions.tolist())
+
     def activate_walk_after_interrupted_tap(self, rear_sector, released, check_epoch, *, stop_requested=None):
         """Attempt one short gait activation; callers still require upright recovery."""
         response = dict(attempted=False, reason='no_recent_clear_rear')
