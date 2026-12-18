@@ -11,6 +11,7 @@ import threading
 import time
 import numpy as np
 from scipy.spatial.transform import Rotation
+from .kick_alignment import StrikeObservationUnavailable
 from .kick_client import stamp_seconds
 
 
@@ -76,6 +77,13 @@ def close_tap_target(ball, normal, axis, gap, lateral):
     return np.asarray(ball) + 2. * (goalward * direction + steer_infield * sideways * np.asarray(axis))
 
 
+def tap_attempts(report):
+    """Count motions that may have moved the ball, including interrupted taps."""
+    sent = sum(event['tap'].get('commands_sent', 1) > 0
+               for event in report.get('stages', []) if 'tap' in event)
+    return max(report.get('touches', 0), sent)
+
+
 def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
               front_m=.155,left_m=-.10,heading_bias_deg=15.,position_tolerance_m=.006,
               progress=None,stop_requested=None,fine_pulses=False,shot_retry=False):
@@ -91,7 +99,8 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
         if progress:progress(dict(stage=stage,touches=len(rows),sim_time=float(estimates.clock),**values))
     visual = getattr(node, '_sensor_behaviour', None)
     close_shots = visual is not None and node.params.get('close_shots', False)
-    for index in range(max_touches + int(shot_retry)):
+    check_after_last_tap = shot_retry or bool(visual and node.params.get('stage_recovery'))
+    for index in range(max_touches + int(check_after_last_tap)):
         if stop_requested and stop_requested():reason='stop_requested';break
         if time.monotonic()>deadline or estimates.clock-start>max_seconds:reason='transport_timeout';break
         if getattr(node,'_sensor_behaviour',None):
@@ -135,7 +144,7 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
             limits = dict(min_gap=1.02, max_gap=1.52) if close_shots else {}
             width = g.get('width', 0.)
             action = window(gap, lateral, width, **limits)
-            if shot_retry and index == 0:
+            if shot_retry and index == 0 and max_touches > 0:
                 # At this distance the oblique sync60 tap can leave room for a shot.
                 if window(gap, lateral, width, min_gap=1.44, max_gap=1.92) == 'shoot':
                     action = 'advance'
@@ -207,53 +216,59 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
         event=dict(index=index,ball_before=p.tolist(),stance_checks=[])
         stages.append(event)
         track_strike = bool(visual and node.params.get('scan_tap_alignment') and remaining < 1.7)
-        for attempt in range(4):
-            emit('align_for_tap',remaining_m=remaining,attempt=attempt,scan_tracking=track_strike)
-            try:
-                a=node.align_for_kick(goal_xy=tap_goal,front_m=front_m,left_m=left_m,heading_bias_deg=heading_bias_deg,
-                    position_tolerance_m=position_tolerance_m,yaw_tolerance_deg=1.,max_seconds=35.,
-                    fine_pulses=fine_pulses,strike=track_strike,follow_goal=tap_goal is goal)
-            except RuntimeError as error:
-                if not track_strike or str(error) != 'strike_track_requires_observation':
-                    raise
-                reason = 'tap_alignment:strike_track_requires_observation'
-                if attempt == 3:
-                    break
-                visual.ensure_ball(after=float(estimates.clock) - 1.)
-                visual.prepare_approach(tap_goal)
-                continue
-            event['alignment']=asdict(a)
-            if not a.succeeded:
-                reason='tap_alignment:'+a.reason
-                break
-            reason='touch_limit'
-            emit('hold_before_tap')
-            h=node.hold_still(seconds=1.);event['pause']=h
-            if not h['succeeded']:
-                reason='tap_pause_failed'
-                break
-            if not bounds:
-                break
-            observation=measure_stance(visual,h['end_sim_sec'])
-            accepted=stance_ok(observation,bounds)
-            event['stance_checks'].append(dict(observation=observation,accepted=accepted))
-            emit('tap_stance_check',observation=observation,accepted=accepted,attempt=attempt)
-            if accepted:
-                break
-            if not observation:
-                reason='no_fresh_ankle_tf'
-                break
-            if attempt==3:
-                reason='tap_stance_retry_limit'
-                break
-            emit('step_back_for_stance',attempt=attempt)
-            if not step_back(visual,attempt):
-                reason='stance_step_blocked'
-                break
-        if reason!='touch_limit':break
-        # Save actual strike placement after the final stance has settled.
         alignment = node._prepare_alignment()
-        t,r,b,y=alignment.snapshot(strike=track_strike);c,s=math.cos(y),math.sin(y)
+        for attempt in range(4):
+            emit('align_for_tap', remaining_m=remaining, attempt=attempt, scan_tracking=track_strike)
+            try:
+                a = node.align_for_kick(goal_xy=tap_goal, front_m=front_m, left_m=left_m,
+                    heading_bias_deg=heading_bias_deg, position_tolerance_m=position_tolerance_m,
+                    yaw_tolerance_deg=1., max_seconds=35., fine_pulses=fine_pulses,
+                    strike=track_strike, follow_goal=tap_goal is goal)
+                event['alignment'] = asdict(a)
+                if not a.succeeded:
+                    reason = 'tap_alignment:' + a.reason
+                    break
+                emit('hold_before_tap')
+                h = node.hold_still(seconds=1.)
+                event['pause'] = h
+                if not h['succeeded']:
+                    reason = 'tap_pause_failed'
+                    break
+                if bounds:
+                    observation = measure_stance(visual, h['end_sim_sec'])
+                    accepted = stance_ok(observation, bounds)
+                    event['stance_checks'].append(dict(observation=observation, accepted=accepted))
+                    emit('tap_stance_check', observation=observation, accepted=accepted, attempt=attempt)
+                    if not accepted:
+                        if observation is None:
+                            reason = 'no_fresh_ankle_tf'
+                            break
+                        if attempt == 3:
+                            reason = 'tap_stance_retry_limit'
+                            break
+                        emit('step_back_for_stance', attempt=attempt)
+                        if not step_back(visual, attempt):
+                            reason = 'stance_step_blocked'
+                            break
+                        continue
+                # Reacquisition requires a new alignment and stance hold before any tap.
+                t, r, b, y = alignment.snapshot(strike=track_strike)
+                reason = 'touch_limit'
+                break
+            except StrikeObservationUnavailable:
+                reason = 'tap_alignment:strike_track_requires_observation'
+                emit('retry_tap_observation', attempt=attempt)
+                if attempt == 3 or not track_strike:
+                    break
+                budget = max_seconds - (float(estimates.clock) - start)
+                if budget <= 0. or time.monotonic() >= deadline:
+                    reason = 'transport_timeout'
+                    break
+                visual.ensure_ball(after=float(estimates.clock), timeout_sim=min(25., budget))
+                visual.prepare_approach(tap_goal)
+        if reason != 'touch_limit':
+            break
+        c, s = math.cos(y), math.sin(y)
         if shot_retry:
             seen = visual.status.get('ball_observed_at')
             if seen is None or not -.05 <= t-seen <= 25.:
@@ -273,6 +288,8 @@ def transport(node,*,target_xy,goal_xy,max_touches=45,max_seconds=1500.,
             ball_front_left=event['actual_strike_front_left_m'])
         emit('start_state_recorded')
 
+        if visual is not None and node.params.get('recover_interrupted_tap_with_walk'):
+            event['pre_tap_rear_sector'] = visual.tap_recovery_clearance(float(estimates.clock))
         respawns_before=estimates.respawns
         emit('tap')
         k=node.tap(wall_timeout=240.);event['tap']=asdict(k)

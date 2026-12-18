@@ -93,6 +93,27 @@ def placement(node, goal, *, strike=False):
                 ball_age_s=node._sensor_behaviour.status.get('ball_age'))
 
 
+def uncertain_strike_track(status, now):
+    """A fresh scan can still be registered to an old image with large drift."""
+    if not status:
+        return False
+    observed_at = status.get('ball_observed_at')
+    if observed_at is None:
+        return True
+    age = now - observed_at
+    if not -.05 <= age <= 26.:
+        return True
+    if age <= 18.:
+        return False
+
+    scan = status.get('strike_scan') or {}
+    registration = scan.get('result')
+    return (not -.05 <= now - scan.get('t', -math.inf) <= .85
+            or abs(scan.get('observed_at', -math.inf) - observed_at) > .25
+            or not isinstance(registration, dict)
+            or math.hypot(*registration['correction_m']) >= .17)
+
+
 def rolling_time(distance, speed, deceleration=.60):
     """Seconds to cover distance with constant rolling deceleration."""
     if distance <= 0:
@@ -103,7 +124,7 @@ def rolling_time(distance, speed, deceleration=.60):
     return 2 * distance / (speed + math.sqrt(discriminant))
 
 
-def crossing(goal, keeper_rows, ball_xy, now, *, close=False):
+def crossing(goal, keeper_rows, ball_xy, now, *, close=False, lower_speed_mps=None):
     """Infer the swing-to-crossing interval and shot lane from RGB-D geometry."""
     center = np.asarray(goal['center'])
     normal = np.asarray(goal['normal'])
@@ -127,6 +148,8 @@ def crossing(goal, keeper_rows, ball_xy, now, *, close=False):
     lane = lateral * (plane + .5) / (gap + .5)
     near_edge, far_edge, lower_speed = (.33, .26, 1.46) if close else (.23, .23, 1.78)
     entry = rolling_time((run - near_edge) / projection, 2.08)
+    if lower_speed_mps is not None:
+        lower_speed = lower_speed_mps
     exit = rolling_time((run + far_edge) / projection, lower_speed)
     if entry is None or exit is None:
         return None
@@ -208,6 +231,8 @@ def wait_for_calibrated_opening(visual, node, max_seconds):
     deadline = time.monotonic() + 235
     visual.emit('observe_keeper_and_wait_for_opening')
     last_logged = start - 2.
+    last_slow_recheck = start - 2.
+    close = node.params.get('close_shots', False)
     remember = node.params.get('keeper_memory', False)
     anchor = getattr(visual, 'keeper_anchor', None) if remember else None
     if remember:
@@ -241,7 +266,7 @@ def wait_for_calibrated_opening(visual, node, max_seconds):
         if forecast is not None and ball is not None and goal is not None:
             fit, reference, disagreement, geometry_rows = forecast
             geometry = crossing(
-                goal, geometry_rows, ball[:2], reference, close=node.params.get('close_shots', False)
+                goal, geometry_rows, ball[:2], reference, close=close
             )
             if geometry is not None:
                 lane, delay, gap, plane = geometry
@@ -253,7 +278,31 @@ def wait_for_calibrated_opening(visual, node, max_seconds):
                                 keeper_plane_m=plane, source=source, **result)
                     last_logged = now
                 margin = .95 if lidar_fit is not None else (.90 if now == reference else 1.02 + disagreement)
-                if result['predicted_min_separation_m'] >= margin:
+                uncertain = close and uncertain_strike_track(status, now)
+                if uncertain:
+                    # The fitted keeper path is relative to an uncertain ball position.
+                    margin += .07
+                clearance = result['predicted_min_separation_m']
+                accepted = clearance >= margin
+                if lidar_fit is not None and close and clearance >= .95:
+                    # Recheck every would-be approval, including high nominal clearances.
+                    slow_geometry = crossing(
+                        goal, geometry_rows, ball[:2], reference, close=True, lower_speed_mps=1.40,
+                    )
+                    slow_delay = slow_geometry[1] if slow_geometry is not None else None
+                    slow_clearance = None
+                    if slow_delay is not None:
+                        slow = opening(fit, lane, slow_delay, offset=now-reference)
+                        slow_clearance = slow['predicted_min_separation_m']
+                    accepted = slow_clearance is not None and slow_clearance >= margin
+                    result.update(slow_clearance_m=slow_clearance, slow_delay_s=slow_delay,
+                                  strike_track_uncertain=uncertain)
+                    if accepted or now - last_slow_recheck >= 1.:
+                        visual.emit('slow_shot_recheck', sim_time=now, clearance_m=clearance,
+                                    required_clearance_m=margin, accepted=accepted,
+                                    slow_clearance_m=slow_clearance, slow_delay_s=slow_delay)
+                        last_slow_recheck = now
+                if accepted:
                     return dict(source=source,
                                 observation_stamp=geometry_rows[-1]['t'], decision_time=now,
                                 gap_m=gap, keeper_plane_m=plane, **result)

@@ -4,6 +4,18 @@ import math
 import numpy as np
 
 
+def supported_shot_handoff(start, tick, imu_sample, stance):
+    """Check for a level pair of soles and bounded body motion after contact."""
+    if not 9.22 - 1e-6 <= tick - start <= 9.32 + 1e-6 or not stance or imu_sample is None:
+        return False
+    stamp, gyro, rotation = imu_sample
+    sole_difference = stance.get('sole_height_difference_m', math.inf)
+    tilt = math.degrees(math.acos(float(np.clip(rotation.as_matrix()[2, 2], -1, 1))))
+    return (abs(tick - stamp) <= .012 and
+            start + 8.85 <= stance['time'] <= tick and tick - stance['time'] <= .32 and
+            sole_difference <= .025 and tilt <= 12. and np.linalg.norm(gyro) <= 1.25)
+
+
 class KickFeedback:
     def __init__(self):
         self.imu = deque(maxlen=8)

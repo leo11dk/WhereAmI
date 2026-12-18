@@ -13,7 +13,7 @@ import time
 
 import numpy as np
 
-from .kick_feedback import KickFeedback
+from .kick_feedback import KickFeedback, supported_shot_handoff
 from .kick_policy import ImuAttitude, KickPolicy
 
 
@@ -30,6 +30,14 @@ class KickResult:
     release_sim_sec: float | None
 
 
+def motion_interrupted(reason):
+    """Classify transient command/input failures that can be checked after release."""
+    return reason.partition(':')[0] in {
+        'ready_timeout', 'tap_sensor_sync_timeout', 'kick_sensor_sync_timeout',
+        'sensor_command_gap', 'imu_time_gap', 'wall_timeout', 'release_clock_timeout',
+    }
+
+
 def stamp_seconds(stamp):
     return float(stamp.sec) + float(stamp.nanosec)*1e-9
 
@@ -37,6 +45,7 @@ def stamp_seconds(stamp):
 # Only the tested sync60 policy has a verified post-contact handoff at 4.60 s.
 SYNC60_SHA = 'ad1d7be8009e19c44e76b069e47f29702d761af368c41f0cd793565ca3622e59'
 
+STABLE_KICK_SHA = 'a055944446cafc1d3b33f5c724490d72c1e1bbf20d5cbd56b89458c86f28be34'
 
 def command_duration(policy, hold_seconds, *, tap, recovery):
     duration = len(policy.reference_q)*.02 + hold_seconds
@@ -176,12 +185,18 @@ class KickController:
         max_gap = 0.
         reason = 'ready_timeout'
         succeeded = False
+        early_handoff = False
         try:
             self.node.stop()
             tap = getattr(self.node, '_tap_controller', None) is self
-            recovery = bool(getattr(self.node, 'params', {}).get('balance_recovery', False))
+            params = getattr(self.node, 'params', {})
+            recovery = bool(params.get('balance_recovery', False))
             duration = command_duration(self.policy,hold_seconds,tap=tap,recovery=recovery)
             encoder_driven = not tap and not self.synchronized_tap
+            visual = getattr(self.node, '_sensor_behaviour', None)
+            check_handoff = (encoder_driven and recovery and visual is not None
+                             and params.get('shot_balance_handoff', False)
+                             and self.policy.metadata.get('policy_sha256') == STABLE_KICK_SHA)
             synchronized = self.synchronized_tap or recovery or encoder_driven
             self._state('PREPARING')
             deadline = time.monotonic()+ready_timeout
@@ -252,6 +267,10 @@ class KickController:
                         if sample is None or not -.0021 <= now-tick <= .035:
                             self._cv.wait(.002)
                             continue
+                        if check_handoff and supported_shot_handoff(start, tick, sample, visual.status.get('tap_stance')):
+                            early_handoff = True
+                            end = now
+                            break
                     elif synchronized:
                         # /clock is published first. Do not act on the previous
                         # 50 Hz joint sample when its successor is in flight.
@@ -290,7 +309,7 @@ class KickController:
             released = None
             try:
                 if last_send is not None:
-                    self._state('RELEASING',last_command_sim_sec=last_send)
+                    self._state('RELEASING', last_command_sim_sec=last_send, early_handoff=early_handoff)
                     deadline = time.monotonic()+10.
                     with self._cv:
                         while self._clock < last_send+.25 and time.monotonic()<deadline:
@@ -341,7 +360,7 @@ class KickController:
                         end_sim_sec=self._clock, quiet_seconds=fb.quiet, last_sample=fb.latest.copy(),
                         rejections=fb.rejections.copy())
 
-    def wait_standing(self, *, seconds=1., max_sim_seconds=12., wall_timeout=120.):
+    def wait_standing(self, *, seconds=1., max_sim_seconds=12., wall_timeout=120., require_upright=False):
         """Let the bundled walker settle at zero command before any walking."""
         self.node.stop();quiet=None;checked=None;deadline=time.monotonic()+wall_timeout
         with self._cv:
@@ -357,13 +376,182 @@ class KickController:
                 if self._imu is None or self._joints is None or time.monotonic()-self._imu[3]>.5 or time.monotonic()-self._joints[3]>.5:
                     self._cv.wait(.005);continue
                 checked=now
-                if self._ready():
+                if self._ready() and (not require_upright or self._upright()):
                     if quiet is None:quiet=now
                     if now-quiet>=seconds:
                         return dict(succeeded=True,start_sim_sec=start,end_sim_sec=now,quiet_seconds=now-quiet)
                 else:quiet=None
                 self._cv.wait(.02)
         return dict(succeeded=False,reason='post_release_not_stationary',start_sim_sec=start,end_sim_sec=self._clock)
+
+    def activate_walk_after_interrupted_tap(self, rear_sector, released, check_epoch, *, stop_requested=None):
+        """Attempt one short gait activation; callers still require upright recovery."""
+        response = dict(attempted=False, reason='no_recent_clear_rear')
+        if not rear_sector or rear_sector['rear_clearance_m'] < 1.:
+            return response
+        if not self._call_lock.acquire(blocking=False):
+            return dict(attempted=False, reason='controller_busy')
+        started = None
+        try:
+            deadline = time.monotonic() + 15.
+            while time.monotonic() < deadline:
+                check_epoch()
+                if stop_requested is not None and stop_requested():
+                    return dict(attempted=False, reason='stop_requested')
+                with self._cv:
+                    now = self._clock
+                    if now is None or not 0. <= now - rear_sector['time'] <= 4.5:
+                        return dict(attempted=False, reason='rear_clearance_expired')
+                    if now - released > 2.3:
+                        break
+                    if now >= released + .20 and self._ready() and not self._fault:
+                        angle, _ = self._tilt_and_spin()
+                        if angle is not None and angle <= 20.:
+                            return dict(attempted=False, reason='already_upright', tilt_deg=angle)
+                        if angle is not None and angle <= 30.:
+                            started = now
+                            attitude = ImuAttitude(self._imu[2])
+                            initial_imu_stamp = self._imu[0]
+                            break
+                    self._cv.wait(.02)
+            if started is None:
+                return dict(attempted=False, reason='no_stable_lean')
+            return self._run_walk_activation(started, attitude, initial_imu_stamp, angle,
+                                             check_epoch, stop_requested)
+        finally:
+            self.node.stop()
+            self._call_lock.release()
+
+    def _run_walk_activation(self, started, attitude, imu_stamp, initial_tilt,
+                             check_epoch, stop_requested):
+        response = dict(attempted=True, reason='pulse_wall_timeout',
+                        pulse_start_sim_sec=started, initial_tilt_deg=initial_tilt,
+                        final_tilt_deg=initial_tilt, pulse_sim_sec=0., commands_sent=0,
+                        dynamic_accel_samples=0, longest_feedback_wait_sec=0., startup_spin_samples=0, tilt_samples=[])
+        deadline = time.monotonic() + 7.
+        previous_clock = started
+        last_command = started - .05
+        first_command = None
+        imu_at_command = joint_at_command = float('-inf')
+        next_trace = started
+        spin = 0.
+        accel_norm = float(np.linalg.norm(self._imu[2]))
+        while time.monotonic() < deadline:
+            check_epoch()
+            if stop_requested is not None and stop_requested():
+                response['reason'] = 'stop_requested'
+                break
+            with self._cv:
+                now = self._clock
+                if now is None or now < previous_clock - .001:
+                    response['reason'] = 'motion_clock_discontinuity'
+                    break
+                previous_clock = now
+                response['pulse_sim_sec'] = now - started
+                if self._fault:
+                    response.update(reason='motion_fault', fault=self._fault)
+                    break
+                if now-started >= .80:
+                    response['reason'] = 'pulse_complete'
+                    break
+
+                wall = time.monotonic()
+                wait_for_feedback = False
+                for name, sample in (('imu', self._imu), ('joint', self._joints)):
+                    sim_age = now - sample[0]
+                    wall_age = wall - sample[3]
+                    if not -.02 <= sim_age <= .070001 or wall_age > .65:
+                        response.update(reason=f'stale_{name}_feedback',
+                                        feedback_sim_age_sec=sim_age, feedback_wall_age_sec=wall_age)
+                        break
+                    if wall_age > .25:
+                        wait_for_feedback = True
+                        response['longest_feedback_wait_sec'] = max(response['longest_feedback_wait_sec'],
+                                                                    wall_age)
+                if response['reason'] != 'pulse_wall_timeout':
+                    break
+                if wait_for_feedback:
+                    # Give a paused simulator time to deliver the next packet.
+                    # Never issue a new command until both streams are fresh.
+                    self._cv.wait(.02)
+                    continue
+
+                for stamp, gyro, acceleration in self._samples:
+                    elapsed = stamp - imu_stamp
+                    if elapsed <= 1e-6:
+                        continue
+                    if elapsed > .050001:
+                        response.update(reason='imu_samples_discontinuous', imu_gap_sim_sec=elapsed)
+                        break
+                    attitude.update(gyro, acceleration, min(elapsed, .05))
+                    imu_stamp = stamp
+                    spin = float(np.linalg.norm(gyro))
+                    accel_norm = float(np.linalg.norm(acceleration))
+                    if not 7.5 <= accel_norm <= 12.1:
+                        response['dynamic_accel_samples'] += 1
+                    up_z = attitude.rotation.apply([0., 0., 1.])[2]
+                    tilt = math.degrees(math.acos(float(np.clip(up_z, -1., 1.))))
+                    response['final_tilt_deg'] = tilt
+                    startup_spin = (
+                        first_command is not None and response['commands_sent'] == 1
+                        and 0. <= stamp - first_command <= .09
+                        and tilt <= initial_tilt + .65 and spin <= 2.5
+                    )
+                    if tilt > min(32., initial_tilt + 3.):
+                        response['reason'] = 'lean_grew'
+                        break
+                    if spin > 1.5 and not startup_spin:
+                        response['reason'] = 'spin_limit'
+                        break
+                    if spin > 1.5:
+                        response['startup_spin_samples'] += 1
+                    if tilt <= 18.:
+                        response['reason'] = 'lean_reduced'
+                        break
+
+                if now >= next_trace or response['reason'] != 'pulse_wall_timeout':
+                    response['tilt_samples'].append(dict(t=now, tilt_deg=response['final_tilt_deg'],
+                                                         spin_rad_s=spin, accel_norm=accel_norm))
+                    next_trace = now + .10
+                if response['reason'] != 'pulse_wall_timeout':
+                    break
+
+                # A brief clock-before-sensor scheduling gap can heal. While
+                # waiting, require both streams to advance before renewing motion.
+                joint_stamp = self._joints[0]
+                if (spin <= 1.5 and now-last_command >= .039 and imu_stamp > imu_at_command + 1e-6
+                        and joint_stamp > joint_at_command + 1e-6
+                        and now-min(imu_stamp, joint_stamp) <= .030001):
+                    self.node.cmd_vel(-.025, 0., 0.)
+                    last_command = now
+                    if first_command is None:
+                        first_command = now
+                    imu_at_command, joint_at_command = imu_stamp, joint_stamp
+                    response['commands_sent'] += 1
+                self._cv.wait(.02)
+        return response
+
+    def _tilt_and_spin(self):
+        if self._clock is None or self._imu is None or self._joints is None:
+            return None, None
+        imu, joints = self._imu, self._joints
+        if (time.monotonic()-min(imu[3], joints[3]) > .25
+                or not -.02 <= self._clock-imu[0] <= .07
+                or not -.02 <= self._clock-joints[0] <= .10):
+            return None, None
+        gravity = np.linalg.norm(imu[2])
+        if not 7.5 <= gravity <= 12.1:
+            return None, None
+        tilt = math.degrees(math.acos(float(np.clip(imu[2][2] / gravity, -1., 1.))))
+        return tilt, float(np.linalg.norm(imu[1]))
+
+    def _upright(self):
+        recent = [sample[2] for sample in self._samples if self._imu[0] - sample[0] <= .5]
+        if not recent:
+            return False
+        up = np.mean(recent, axis=0)
+        gravity = np.linalg.norm(up)
+        return 8.5 < gravity < 11.2 and up[2] >= gravity * math.cos(math.radians(20.))
 
     def _input_ages(self):
         return dict(clock=self._clock,imu=None if self._imu is None else

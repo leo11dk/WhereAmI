@@ -7,6 +7,10 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 
+class StrikeObservationUnavailable(TimeoutError):
+    """The short-range ball estimate is missing, stale or in another frame."""
+
+
 def wrap(angle):
     return math.atan2(math.sin(angle), math.cos(angle))
 
@@ -42,24 +46,30 @@ class KickAlignmentController:
 
     def snapshot(self, *, strike=False):
         e=self.estimates
-        if getattr(getattr(self.node,'_sensor_behaviour',None),'check_epoch',None):self.node._sensor_behaviour.check_epoch()
+        visual_guard = getattr(getattr(self.node, '_sensor_behaviour', None), 'check_epoch', None)
+        if visual_guard is not None:
+            visual_guard()
         with e.cv:
-            if not e.ready():
+            if not strike and not e.ready():
                 self.node.stop()
                 e.wait_ready(timeout=5.)
-            if getattr(getattr(self.node,'_sensor_behaviour',None),'check_epoch',None):self.node._sensor_behaviour.check_epoch()
-            root,ball=e.root.copy(),e.ball.copy()
             if strike:
-                deadline=time.monotonic()+2.
-                while (e.strike is None or time.monotonic()-e.strike['wall']>=.5
-                       or not -.03<=e.clock-e.strike['t']<.12
-                       or e.strike['frame']!=e.root['frame']):
+                deadline = time.monotonic() + 2.
+                while not (e.ready() and e.strike is not None
+                           and time.monotonic() - e.strike['wall'] < .5
+                           and -.03 <= e.clock - e.strike['t'] < .12
+                           and e.strike['frame'] == e.root['frame']):
+                    if visual_guard is not None:
+                        visual_guard()
                     self.node.stop()
-                    if time.monotonic()>=deadline:
-                        raise RuntimeError('strike_track_requires_observation')
+                    if time.monotonic() >= deadline:
+                        raise StrikeObservationUnavailable('strike_track_requires_observation')
                     e.cv.wait(.025)
-                root,ball=e.root.copy(),e.strike.copy()
-            t=float(e.clock)
+            if visual_guard is not None:
+                visual_guard()
+            root = e.root.copy()
+            ball = (e.strike if strike else e.ball).copy()
+            t = float(e.clock)
         r=Rotation.from_quat(root['q'])
         tilt=math.acos(float(np.clip(r.as_matrix()[2,2],-1,1)))
         if root['p'][2]<.3 or tilt>math.radians(60):raise RuntimeError('fall_during_alignment')
@@ -105,6 +115,8 @@ class KickAlignmentController:
                     self.node.cmd_vel(*cmd)
                 self.trace.append([t,*root['p'][:2],yaw,*ball['p'][:2],*error,yaw_error,*cmd])
                 with self.estimates.cv:self.estimates.cv.wait(.02)
+        except StrikeObservationUnavailable:
+            raise
         except Exception as exc:reason=str(exc)
         finally:self.node.stop()
         t,root,ball,yaw=snapshot()

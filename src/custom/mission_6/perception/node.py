@@ -89,17 +89,43 @@ class SoccerPerception(Node):
    d=json.loads(m.data)
    with self.lock:self.accept_status(self.tracking.update(d))
   except (ValueError,KeyError):pass
+ @staticmethod
+ def search_seed(previous, current, root, ball, goal, carried):
+  """Transfer local search directions only through nearby odometry epochs."""
+  epoch=current.get('epoch')
+  reason=current.get('epoch_reason','')
+  stamp=current.get('epoch_start_sim_sec',-math.inf)
+  if (not epoch or 'RESPAWN' in reason or 'CLOCK' in reason
+      or previous.get('epoch','').rsplit(':',1)[0]!=epoch.rsplit(':',1)[0]):
+   return None
+  near_origin=root is None or np.linalg.norm(root[1][:2])<.25
+  same_tracking_gap=(reason=='TRACKING_GAP_NEW_ODOM_EPOCH' and (
+      root is None or (np.linalg.norm(root[1][:2])<.55
+                       and abs(root[2].as_euler('xyz')[2])<.30)))
+  # A stopped robot can publish several short-lived odometry origins while
+  # the scan geometry recovers. Keep only the original search direction.
+  carry_limit=12. if same_tracking_gap else 6.
+  valid_carry=(carried and carried.get('epoch')==previous.get('epoch')
+               and 0.<=stamp-carried.get('created_at',-math.inf)<=carry_limit
+               and (near_origin or same_tracking_gap))
+  if valid_carry and (root is None or goal is None and carried.get('goal') is not None):
+   return dict(carried,epoch=epoch)
+  if root is not None and (ball is not None or goal is not None):
+   _,position,rotation=root
+   basis=Rotation.from_euler('z',-rotation.as_euler('xyz')[2])
+   def local(point):
+    return basis.apply(np.r_[np.asarray(point)[:2]-position[:2],0.])[:2].tolist()
+   return dict(epoch=epoch,created_at=stamp,source='previous camera geometry for search only',
+               ball=local(ball) if ball is not None else None,
+               goal=local(goal['center']) if goal is not None else None,
+               goal_width=goal.get('width') if goal is not None else None,
+               goal_normal=basis.apply(np.r_[goal['normal'],0.])[:2].tolist() if goal is not None else None)
+  return dict(carried,epoch=epoch) if valid_carry else None
+
  def accept_status(self,d):
   if self.odom_status.get('epoch') and d.get('epoch')!=self.odom_status['epoch']:
    with self.lock:
-    self.recovery_seed=None
-    if self.root is not None and 'RESPAWN' not in d.get('epoch_reason',''):
-     _,position,rotation=self.root;yaw=rotation.as_euler('xyz')[2]
-     basis=Rotation.from_euler('z',-yaw)
-     def local(point):return basis.apply(np.r_[np.asarray(point)[:2]-position[:2],0.])[:2].tolist()
-     self.recovery_seed=dict(epoch=d.get('epoch'),source='last sensor estimates transformed into approximate new scan origin; search only',
-      ball=local(self.ball) if self.ball is not None else None,
-      goal=local(self.goal['center']) if self.goal is not None else None)
+    self.recovery_seed=self.search_seed(self.odom_status,d,self.root,self.ball,self.goal,self.recovery_seed)
     self.ball=self.ball_last=self.ball_observed=self.goal=self.goal_candidate=None;self.goal_hits=0;self.last_goal=None
     self.keeper_history.clear();self.lidar_keeper_history.clear();self.last_keeper_scan=-1.
     self.goal_track=None;self.ball_association.reset();self.reset_strike_tracking()
@@ -223,7 +249,7 @@ class SoccerPerception(Node):
     ankles.append(p);foot_times.append(stamp(tf.header.stamp))
     soles.append(rotation.apply(p+r.apply([.035,0.,-.035])))
     local=np.array([[-.05,.025,-.03],[-.05,-.025,-.03],[.12,.03,-.03],[.12,-.03,-.03]])
-    minima.extend(rotation.apply(r.apply(local)+p)[:,2]-.005)
+    minima.append(float(np.min(rotation.apply(r.apply(local)+p)[:,2]-.005)))
    height=-float(min(minima))
    if not .35<height<1.1:raise ValueError('invalid_kinematic_height')
   except Exception as error:self.last_error='WAIT_FOOT_TF:'+str(error)[:100];return
@@ -240,7 +266,8 @@ class SoccerPerception(Node):
    self.root_pub.publish(m)
    # Express ankle separation laterally in the horizontal heading frame.
    span=Rotation.from_euler('xyz',[roll,pitch,0.]).apply(ankles[0]-ankles[1])
-   self.tap_stance=dict(time=min(foot_times),width_m=float(span[1]),stagger_m=float(span[0]))
+   self.tap_stance=dict(time=min(foot_times),width_m=float(span[1]),stagger_m=float(span[0]),
+                        sole_height_difference_m=abs(minima[0]-minima[1]))
    self.root=(t,position,rotation);self.history.append(self.root)
    if all(0 <= t-foot_time <= .13 for foot_time in foot_times):
     self.strike_tracking.update(min(foot_times),np.asarray(soles),position[:2])
