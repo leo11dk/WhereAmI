@@ -398,7 +398,7 @@ class NavigationClient:
                 self.node.log('[navigation] localization recovered; resuming the same goal')
                 holding = False
             unavailable_since = None
-            if cone and acked:
+            if acked:
                 # These states bypass the path follower's progress watchdog.
                 now = time.monotonic()
                 if nav.get('state') != 'SUCCEEDED':
@@ -407,7 +407,8 @@ class NavigationClient:
                         ('ALIGNING_AT_GOAL', 'BRAKING_AT_PIVOT', 'SETTLING_AT_GOAL')):
                     if aligning_since is None:
                         aligning_since = now
-                    if now - aligning_since >= 20.0:
+                    # Ordinary waypoints can require a full half turn on a slow host.
+                    if now - aligning_since >= (20.0 if cone else 45.0):
                         raise TimeoutError(f"arrival stalled: {nav.get('reason')} "
                                            f"target={goal_map} pose={nav.get('pose_xy')}")
                 else:
@@ -420,18 +421,15 @@ class NavigationClient:
             if nav.get('id') == goal_id and nav.get('state') == 'SUCCEEDED':
                 pose = self.node.pose(timeout=0.05)
                 tolerance = float(self.node.get_parameter('arrival_tolerance_m').value)
-                if cone:
-                    confirmed = self._arrival_confirmed(
-                        nav, pose, goal_map, map_yaw, epoch, map_id, tolerance
-                    )
-                    if terminal_at is None:
-                        terminal_at = time.monotonic()
-                        self.node.log(f"[navigation] stopped target={goal_map} pose={pose} "
-                                      f"pivot={nav.get('settled_pivot_xy')} yaw={map_yaw}")
-                else:
-                    confirmed = pose is not None and math.hypot(
-                        pose[0] - goal_map[0], pose[1] - goal_map[1]
-                    ) <= tolerance
+                if terminal_at is None:
+                    terminal_at = time.monotonic()
+                    self.node.log(f"[navigation] stopped target={goal_map} pose={pose} "
+                                  f"pivot={nav.get('settled_pivot_xy')} yaw={map_yaw}")
+                # Only M2 has a distinct in-place camera goal. A regular leg
+                # always verifies the original map point, including on replay.
+                confirmed = self._arrival_confirmed(
+                    nav if cone else {}, pose, goal_map, map_yaw, epoch, map_id, tolerance
+                )
                 if not confirmed:
                     settled_since = None
                 else:
@@ -441,7 +439,7 @@ class NavigationClient:
                         self.node.get_parameter('arrival_settle_sec').value
                     ):
                         return
-            if cone and time.monotonic() >= report_at:
+            if time.monotonic() >= report_at:
                 self.node.log(f"[navigation] waiting {goal_id} {nav.get('state')} "
                               f"{nav.get('reason')} target={goal_map} pose={nav.get('pose_xy')}")
                 report_at = time.monotonic() + 10.0
